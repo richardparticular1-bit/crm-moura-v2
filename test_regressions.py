@@ -14,9 +14,19 @@ from backup_service import GROUPS, export_records, include_files, restore_record
 
 class RegressionTests(unittest.TestCase):
     def test_health_does_not_query_database(self):
+        from starlette.requests import Request
+        async def next_handler(request):
+            return main.health()
         with patch.object(main, 'SessionLocal', side_effect=AssertionError('Health consultou banco')):
             response = main.health()
+            coroutine = main.auth_middleware(Request({'type':'http','method':'GET','path':'/api/health','headers':[]}), next_handler)
+            try:
+                coroutine.send(None)
+                self.fail('Health tentou aguardar uma operação externa')
+            except StopIteration as completed:
+                through_middleware = completed.value
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(through_middleware.status_code, 200)
         self.assertEqual(response.headers['cache-control'], 'no-store')
 
     def test_startup_seeds_settings_in_batch_without_overwriting(self):

@@ -177,7 +177,7 @@ def _usuario_do_token(db, token: str) -> Usuario | None:
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
-    if request.method != "OPTIONS" and path.startswith("/api") and not any(path.startswith(w) for w in AUTH_LIVRE):
+    if request.method != "OPTIONS" and path.startswith("/api") and path != "/api/health" and not any(path.startswith(w) for w in AUTH_LIVRE):
         auth = request.headers.get("authorization", "")
         token = auth[7:] if auth.lower().startswith("bearer ") else ""
         with SessionLocal() as db:
