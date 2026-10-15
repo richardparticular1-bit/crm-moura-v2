@@ -1,4 +1,4 @@
-const CACHE = "crm-moura-v6";
+const CACHE = "crm-moura-v7";
 const ASSETS = ["/", "/static/appearance.js", "/static/layout.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 self.addEventListener("install", (event) => {
   event.waitUntil(

@@ -12,6 +12,7 @@ import models
 GROUPS = [
     ("profissionais", models.Profissional), ("patients", models.Paciente),
     ("appointments", models.Consulta), ("surveys", models.Pesquisa),
+    ("lista_espera", models.ListaEspera),
     ("tarefas", models.Tarefa), ("chat_mensagens", models.MensagemChat),
     ("orcamentos", models.Orcamento), ("orcamento_itens", models.OrcamentoItem),
     ("lancamentos", models.Lancamento), ("evolucoes", models.Evolucao),
@@ -66,18 +67,19 @@ def include_files(data, download):
 def restore_records(db, clinic_id, data, upload, delete, *, external_copy=None, storage_prefix=None, before_commit=None, dry_run=False):
     if data.get("backupVersion") != 2 or data.get("scope") != "clinical":
         raise HTTPException(422, "Backup antigo ou incompleto. Use um backup clínico versão 2; não importe dados reais com o formato antigo.")
-    if any(name not in data or not isinstance(data[name], list) for name, _ in GROUPS):
+    if any((name not in data and name != "lista_espera") or not isinstance(data.get(name, []), list) for name, _ in GROUPS):
         raise HTTPException(422, "Backup incompleto: faltam conjuntos de registros.")
-    if (any(not isinstance(row, dict) for name, _ in GROUPS for row in data[name])
+    if (any(not isinstance(row, dict) for name, _ in GROUPS for row in data.get(name, []))
             or not isinstance(data.get("settings", {}), dict)
             or not isinstance(data.get("files", {}), dict)
             or not isinstance(data.get("signatures", []), list)
             or any(not isinstance(s, dict) or not isinstance(s.get("path"), str)
                    for s in data.get("signatures", []))
-            or any(not isinstance(value, str) for name, _ in GROUPS for row in data[name]
+            or any(not isinstance(value, str) for name, _ in GROUPS for row in data.get(name, [])
                    for key, value in row.items() if key.endswith("Path") and value)):
         raise HTTPException(422, "Estrutura de backup inválida.")
     digest = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    data = {**data, "lista_espera": data.get("lista_espera", [])}
     marker = "_import_" + digest[:48]  # settings.key tem limite de 60 caracteres
     if db.get(models.Config, (clinic_id, marker)):
         raise HTTPException(409, "Este backup já foi importado nesta clínica.")

@@ -59,3 +59,13 @@ Foram importados 532 registros: 118 pacientes, 31 consultas, 57 lançamentos fin
 A API confirmou pacientes e consultas, leitura de anexo, documento, todas as cinco anamneses e logo. A sessão temporária de diagnóstico foi revogada. A Edge Function de cópia foi substituída por uma função inerte (410) com verificação de JWT habilitada. O original permanece com 532 registros clínicos e 236 objetos no bucket; a v2 tem 228 objetos, contando o backup anterior.
 
 O volume migrado supera o limite de 8 MiB de arquivos do backup JSON atual. Esse botão recusa o volume completo; um backup completo exige exportação separada dos arquivos e dos registros. Essa melhoria ainda não foi implementada.
+
+## Agenda e lista de espera
+
+A agenda permite confirmar, registrar chegada, concluir, cancelar e registrar falta. As ações rápidas usam comparação do status esperado para evitar sobrescrever alterações de outro usuário. A conclusão atualiza a última visita na mesma transação. As alterações de agenda são serializadas por clínica no PostgreSQL para impedir reserva simultânea do mesmo horário.
+
+A lista de espera fica em `crm_v2.lista_espera`, com paciente único por clínica, profissional opcional, procedimento, duração, preferências e indicação de contato realizado. O agendamento remove a entrada na mesma transação que cria a consulta; conflitos mantêm a entrada e o formulário. Ao cancelar ou registrar falta, a agenda oferece a lista para preencher o horário, filtrando o profissional. Nenhuma mensagem externa é enviada automaticamente.
+
+A tabela foi provisionada por `schema-waitlist.sql`, tem RLS e não permite acesso de `anon`/`authenticated`. Os backups clínicos incluem a lista; arquivos antigos de versão 2 sem esse grupo continuam aceitos. A limitação de 8 MiB dos arquivos permanece.
+
+Na checagem de 15/10/2026, o Supabase apontou RLS desabilitado e permissões de leitura de `anon`/`authenticated` nas tabelas antigas `public.assinaturas_clinica`, `public.planos_saas` e `public.feedback_sac`. Esse achado é anterior às alterações da v2 e requer revisão separada do ambiente original. Referência: https://supabase.com/docs/guides/database/database-linter?lint=0013_rls_disabled_in_public

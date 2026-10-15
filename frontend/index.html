@@ -233,7 +233,7 @@ const IC = {
 };
 
 /* ── estado global ── */
-let DB = { patients:[], appointments:[], surveys:[], settings:{}, profissionais:[], tarefas:[], chat:[], aniversariantes:[], lancamentos:[], orcamentos:[], retornos:[], despesas:[], anamneseRemota:[] };
+let DB = { patients:[], appointments:[], surveys:[], settings:{}, profissionais:[], tarefas:[], chat:[], aniversariantes:[], lancamentos:[], orcamentos:[], retornos:[], despesas:[], anamneseRemota:[], waitlist:[] };
 let TAB = "dash";
 let AGENDA_DAY = todayISO();
 let AGENDA_VIEW = "dia"; // dia | semana | mes | ano
@@ -285,7 +285,7 @@ const CONSULTORIO_TOKEN = new URLSearchParams(window.location.search).get("consu
 /* Evita cliques duplos criando registros repetidos: chamadas de escrita
    (POST/PUT/DELETE) idênticas e simultâneas são ignoradas — a segunda
    tentativa não chega a sair pela rede. */
-const _WRITE_METHODS = new Set(["POST","PUT","DELETE"]);
+const _WRITE_METHODS = new Set(["POST","PUT","PATCH","DELETE"]);
 const _inFlight = new Set();
 function _modalBusy(busy){
   const modalEl = document.querySelector("#modalBg .modal");
@@ -379,7 +379,7 @@ function aplicarMarcaSidebar(){
   }
 }
 async function reloadAll() {
-  const [patients, appointments, surveys, settings, profissionais, tarefas, aniversariantes, lancamentos, orcamentos, retornos, despesas, anamneseRemota] = await Promise.all([
+  const [patients, appointments, surveys, settings, profissionais, tarefas, aniversariantes, lancamentos, orcamentos, retornos, despesas, anamneseRemota, waitlist] = await Promise.all([
     api("GET", "/patients"),
     api("GET", "/appointments"),
     api("GET", "/surveys"),
@@ -392,8 +392,9 @@ async function reloadAll() {
     api("GET", "/retornos"),
     api("GET", "/despesas"),
     api("GET", "/anamnese-remota"),
+    api("GET", "/waitlist"),
   ]);
-  DB = { patients, appointments, surveys, settings, profissionais, tarefas, aniversariantes, lancamentos, orcamentos, retornos, despesas, anamneseRemota, chat: DB.chat||[] };
+  DB = { patients, appointments, surveys, settings, profissionais, tarefas, aniversariantes, lancamentos, orcamentos, retornos, despesas, anamneseRemota, waitlist, chat: DB.chat||[] };
   ClinicAppearance.apply(settings);
   render();
 }
@@ -462,7 +463,7 @@ const FACIAL_POSICOES = [
 
 /* ── utilidades ── */
 const PROCEDURES = ["Avaliação","Limpeza","Restauração","Canal","Extração","Clareamento","Ortodontia","Implante","Prótese","Radiografias","Lembrete","Outro"];
-const STATUS = { agendado:"Agendado", confirmado:"Confirmado", concluido:"Concluído", faltou:"Faltou", cancelado:"Cancelado" };
+const STATUS = { agendado:"Agendado", confirmado:"Confirmado", chegou:"Chegou", concluido:"Concluído", faltou:"Faltou", cancelado:"Cancelado" };
 const STATUS_TAREFA = { pendente:"Pendente", em_andamento:"Em andamento", concluida:"Concluída" };
 const PRIO = { baixa:"Baixa", normal:"Normal", alta:"Alta" };
 const uid = () => Math.random().toString(36).slice(2,9) + Date.now().toString(36);
@@ -507,7 +508,7 @@ function toast(msg){ const t=document.getElementById("toast"); t.textContent=msg
 function calc(){
   const t = todayISO();
   const pendingConfirm = DB.appointments.filter(a=>a.status==="agendado" && a.date>=t && a.date<=addDays(t,2));
-  const futureByPatient = new Set(DB.appointments.filter(a=>a.date>=t && (a.status==="agendado"||a.status==="confirmado")).map(a=>a.patientId));
+  const futureByPatient = new Set(DB.appointments.filter(a=>a.date>=t && ['agendado','confirmado','chegou'].includes(a.status)).map(a=>a.patientId));
   const cutoff = monthsAgo(parseInt(DB.settings.inactivityMonths)||6);
   const cooldown = addDays(t,-30); // convite enviado nos últimos 30 dias sai da fila
   const inactive = DB.patients.filter(p=>(!p.lastVisit || p.lastVisit<cutoff) && !futureByPatient.has(p.id) && (!p.reactivateSentAt || p.reactivateSentAt <= cooldown));
@@ -819,6 +820,55 @@ async function savePatient(id){
 /* ════════════════════════════════════════════
    AGENDA (Dia / Semana / Mês / Ano + Busca)
 ════════════════════════════════════════════ */
+let WAITLIST_SLOT=null;
+async function openWaitlist(slot=null){
+  WAITLIST_SLOT=slot;
+  try{DB.waitlist=await api('GET','/waitlist');}catch(e){return;}
+  const entries=DB.waitlist.filter(e=>!slot?.profissionalId||!e.profissionalId||e.profissionalId===slot.profissionalId);
+  modal('Lista de espera',`
+    ${slot?`<p class="meta" style="margin-bottom:12px">Horário liberado: ${fmtDate(slot.date)} às ${esc(slot.time)} · ${slot.duracaoMinutos||60} min. Confira as preferências antes de agendar.</p>`:''}
+    <button class="btn sm" onclick="openWaitlistForm()" ${DB.patients.length?'':'disabled'}>Adicionar paciente</button>
+    ${entries.length?entries.map(e=>`<div class="row"><div class="grow"><b>${esc(pName(e.patientId))}</b><p class="meta">${esc(e.procedure)} · ${e.duracaoMinutos} min${e.profissionalId?' · '+esc(profById(e.profissionalId)?.nome||'Profissional'):''}</p><p class="meta">${esc(e.preferencia||'Sem preferência de horário')} · ${e.contatado?'Contato realizado':'Aguardando contato'}</p>${e.notes?`<p class="meta">${esc(e.notes)}</p>`:''}</div><div class="quick-actions"><button class="btn sm" onclick="bookWaitlist('${escJS(e.id)}')">Agendar</button><button class="btn ghost sm" onclick="openWaitlistForm('${escJS(e.id)}')">Editar</button>${e.contatado?'':`<button class="btn ghost sm" onclick="contactWaitlist('${escJS(e.id)}')">Marcar contatado</button>`}<button class="btn danger-link sm" onclick="removeWaitlist('${escJS(e.id)}')">Retirar</button></div></div>`).join(''):'<p class="meta" style="margin-top:16px">Nenhum paciente aguardando para esta seleção.</p>'}
+    <div class="acts"><button class="btn ghost" onclick="closeModal()">Fechar</button></div>`);
+}
+function openWaitlistForm(id){
+  const e=DB.waitlist.find(x=>x.id===id),slot=WAITLIST_SLOT;
+  const patients=DB.patients.slice().sort((a,b)=>a.name.localeCompare(b.name));
+  modal(e?'Editar espera':'Adicionar à lista de espera',`
+    <label class="f"><span>Paciente</span><select id="w-patient" ${e?'disabled':''}>${patients.map(p=>`<option value="${esc(p.id)}" ${e?.patientId===p.id?'selected':''}>${esc(p.name)}</option>`).join('')}</select></label>
+    <label class="f"><span>Procedimento</span><select id="w-procedure">${PROCEDURES.map(p=>`<option ${e?.procedure===p?'selected':''}>${esc(p)}</option>`).join('')}</select></label>
+    <label class="f"><span>Profissional preferido</span><select id="w-prof"><option value="">Sem preferência</option>${DB.profissionais.filter(p=>p.ativo||e?.profissionalId===p.id).map(p=>`<option value="${p.id}" ${e?.profissionalId===p.id?'selected':''}>${esc(p.nome)}</option>`).join('')}</select></label>
+    <label class="f"><span>Duração (minutos)</span><input id="w-duration" type="number" min="15" max="720" step="15" value="${e?.duracaoMinutos||60}"></label>
+    <label class="f"><span>Preferência de dias e horários</span><input id="w-preference" maxlength="200" value="${esc(e?.preferencia||'')}" placeholder="Ex.: segunda a quinta, à tarde"></label>
+    <label class="f"><span>Observações</span><textarea id="w-notes" maxlength="1000" rows="3">${esc(e?.notes||'')}</textarea></label>
+    <div class="acts"><button class="btn ghost" onclick="openWaitlist(WAITLIST_SLOT)">Voltar</button><button class="btn" onclick="saveWaitlist('${escJS(id||'')}')">Salvar</button></div>`);
+}
+async function saveWaitlist(id){
+  const get=k=>document.getElementById(k).value;
+  const e=DB.waitlist.find(x=>x.id===id);
+  const data={patientId:get('w-patient'),procedure:get('w-procedure'),profissionalId:Number(get('w-prof'))||null,duracaoMinutos:Number(get('w-duration')),preferencia:get('w-preference').trim(),notes:get('w-notes').trim(),contatado:e?.contatado||false};
+  if(!data.patientId||data.duracaoMinutos<15||data.duracaoMinutos>720){toast('Informe paciente e duração entre 15 e 720 minutos.');return;}
+  try{await api(id?'PUT':'POST',id?`/waitlist/${id}`:'/waitlist',data);}catch(e){return;}
+  await reloadAll();await openWaitlist(WAITLIST_SLOT);toast('Lista de espera atualizada.');
+}
+async function contactWaitlist(id){
+  const e=DB.waitlist.find(x=>x.id===id);if(!e)return;
+  try{await api('PUT',`/waitlist/${id}`,{...e,contatado:true});}catch(e){return;}
+  await openWaitlist(WAITLIST_SLOT);
+}
+async function removeWaitlist(id){
+  if(!confirm('Retirar este paciente da lista de espera?'))return;
+  try{await api('DELETE',`/waitlist/${id}`);}catch(e){return;}await reloadAll();await openWaitlist(WAITLIST_SLOT);
+}
+function bookWaitlist(id){
+  const e=DB.waitlist.find(x=>x.id===id);if(!e)return;
+  openApptForm(null,e.patientId,WAITLIST_SLOT?.date,WAITLIST_SLOT?.time,id);
+  document.getElementById('a-pat').disabled=true;
+  const proc=document.getElementById('a-proc');
+  if(!Array.from(proc.options).some(o=>o.value===e.procedure))proc.add(new Option(e.procedure,e.procedure));
+  proc.value=e.procedure;document.getElementById('a-dur').value=e.duracaoMinutos;
+  document.getElementById('a-prof').value=e.profissionalId||WAITLIST_SLOT?.profissionalId||'';
+}
 function vAgenda(){
   const viewBtns = ["dia","semana","mes","ano"].map(v=>
     `<button class="btn ${AGENDA_VIEW===v?"":"ghost"} sm" onclick="AGENDA_VIEW='${escJS(v)}';render()" style="text-transform:capitalize">${v}</button>`
@@ -828,7 +878,7 @@ function vAgenda(){
                AGENDA_VIEW==="dia" ? vAgendaDia() :
                AGENDA_VIEW==="semana" ? vAgendaSemana() :
                AGENDA_VIEW==="mes" ? vAgendaMes() : vAgendaAno();
-  return `${header("Agenda","",`<button class="btn" onclick="openApptForm()" ${DB.patients.length===0?"disabled":""}>${IC.plus} Nova consulta</button>`)}
+  return `${header("Agenda","",`<div class="agenda-actions"><button class="btn ghost" onclick="openWaitlist()">Lista de espera (${DB.waitlist.length})</button><button class="btn" onclick="openApptForm()" ${DB.patients.length===0?"disabled":""}>${IC.plus} Nova consulta</button></div>`)}
   <div class="searchbar">${IC.search}<input id="agenda-search" value="${esc(AGENDA_SEARCH)}" oninput="AGENDA_SEARCH=this.value;renderKeepFocusAgenda(this)" placeholder="Buscar paciente na agenda…"></div>
   ${buscando?"":`<div style="display:flex;gap:6px;margin-bottom:14px;flex-wrap:wrap">${viewBtns}</div>`}
   ${body}`;
@@ -891,6 +941,7 @@ function vAgendaDia(){
         </div>
       </div>
       ${pill(a.status)}
+      <div class="quick-actions">${apptQuickButtons(a)}</div>
       <select style="width:auto;font-size:12px;padding:6px 8px" onchange="setApptStatus('${escJS(a.id)}',this.value)">
         ${Object.entries(STATUS).map(([k,v])=>`<option value="${k}" ${a.status===k?"selected":""}>${v}</option>`).join("")}
       </select>
@@ -1152,7 +1203,7 @@ async function tgDragEnd(){
   setTimeout(()=>{ TG_SUPPRESS_CLICK = false; }, 80);
   if(!d.moved){
     // clique/toque simples (sem arrastar): abre a consulta pra edição
-    openApptForm(d.id);
+    openApptQuick(d.id);
     return;
   }
   const novoTime = tgHHMM(d.novoIni);
@@ -1238,15 +1289,24 @@ function vAgendaAno(){
   </div>`;
 }
 
+function apptQuickButtons(a){
+  const next={agendado:[['confirmado','Confirmar'],['chegou','Chegou']],confirmado:[['chegou','Chegou']],chegou:[['concluido','Concluir']]}[a.status]||[];
+  if(['agendado','confirmado','chegou'].includes(a.status))next.push(['faltou','Faltou'],['cancelado','Cancelar consulta']);
+  return next.map(([status,label])=>`<button class="btn ghost sm" onclick="setApptStatus('${escJS(a.id)}','${status}')">${label}</button>`).join('');
+}
+function openApptQuick(id){
+  const a=DB.appointments.find(x=>x.id===id);if(!a)return;
+  modal('Atendimento',`<h2>${esc(pName(a.patientId))}</h2><p class="meta" style="margin:10px 0">${fmtDate(a.date)} às ${esc(a.time)} · ${esc(a.procedure)}</p>${pill(a.status)}<div class="quick-actions" style="margin:16px 0">${apptQuickButtons(a)}</div><div class="acts"><button class="btn ghost" onclick="closeModal()">Fechar</button><button class="btn" onclick="openApptForm('${escJS(id)}')">Editar consulta</button></div>`);
+}
 async function setApptStatus(id,status){
   const a = DB.appointments.find(x=>x.id===id);
-  await api("PUT",`/appointments/${id}`,{...a,status});
-  if(status==="concluido"){
-    const pac = pById(a.patientId);
-    if(pac && (!pac.lastVisit || a.date>pac.lastVisit))
-      await api("PUT",`/patients/${pac.id}`,{...pac,lastVisit:a.date});
-  }
-  await reloadAll();
+  if(!a||status===a.status)return;
+  if(['faltou','cancelado'].includes(status)&&!confirm(status==='faltou'?'Registrar falta deste paciente?':'Cancelar esta consulta?')){render();return;}
+  try{
+    await api('PATCH',`/appointments/${id}/status`,{status,expectedStatus:a.status});
+    closeModal();await reloadAll();toast('Status atualizado: '+STATUS[status]+'.');
+    if(['faltou','cancelado'].includes(status)&&DB.waitlist.length)await openWaitlist({date:a.date,time:a.time,profissionalId:a.profissionalId,duracaoMinutos:a.duracaoMinutos});
+  }catch(e){await reloadAll();}
 }
 async function delAppt(id){
   if(!confirm("Excluir esta consulta?")) return;
@@ -1255,7 +1315,7 @@ async function delAppt(id){
 }
 function agendarPaciente(pid){
   const hoje = todayISO();
-  const futuras = DB.appointments.filter(a=>a.patientId===pid && a.date>=hoje && (a.status==="agendado"||a.status==="confirmado"))
+  const futuras = DB.appointments.filter(a=>a.patientId===pid && a.date>=hoje && ['agendado','confirmado','chegou'].includes(a.status))
     .sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time));
   if(futuras.length===0){ openApptForm(null, pid); return; }
   const p = pById(pid);
@@ -1272,13 +1332,14 @@ function agendarPaciente(pid){
       <button class="btn" onclick="closeModal();openApptForm(null,'${escJS(pid)}')">Agendar mesmo assim</button>
     </div>`);
 }
-function openApptForm(id, patientId, presetDate, presetTime){
+function openApptForm(id, patientId, presetDate, presetTime, waitlistId){
   const a = id ? DB.appointments.find(x=>x.id===id) : null;
   const preSelPid = a ? a.patientId : (patientId || null);
   const preSelPac = preSelPid ? pById(preSelPid) : null;
   const ps = DB.patients.slice().sort((x,y)=>x.name.localeCompare(y.name));
   const profs = DB.profissionais.filter(p=>p.ativo || (a && p.id===a.profissionalId));
   modal(a?"Editar consulta":"Nova consulta",`
+    <input type="hidden" id="a-waitlist" value="${esc(waitlistId||'')}">
     <label class="f"><span>Paciente</span><select id="a-pat" onchange="_apptFormPreencherProntuario()">${ps.map(p=>`<option value="${p.id}" ${preSelPid===p.id?"selected":""}>${esc(p.name)}</option>`).join("")}</select></label>
     <label class="f"><span>Dentista responsável</span><select id="a-prof"><option value="">— Sem preferência —</option>${profs.map(p=>`<option value="${p.id}" ${a&&a.profissionalId===p.id?"selected":""}>${esc(p.nome)}</option>`).join("")}</select></label>
     <div class="grid g2">
@@ -1320,10 +1381,10 @@ async function saveAppt(id){
   if(id){
     const a = DB.appointments.find(x=>x.id===id);
     const status = document.getElementById("a-status")?.value || a.status;
-    await api("PUT",`/appointments/${id}`,{...payload, status, confirmSent:a.confirmSent});
+    try{await api("PUT",`/appointments/${id}`,{...payload, status, confirmSent:a.confirmSent});}catch(e){return;}
     closeModal(); await reloadAll(); toast("Consulta atualizada.");
   } else {
-    await api("POST","/appointments",{...payload, status:"agendado", confirmSent:false});
+    try{await api("POST","/appointments",{...payload, status:"agendado", confirmSent:false,waitlistId:g('a-waitlist')||null});}catch(e){return;}
     AGENDA_DAY=g("a-date"); closeModal(); await reloadAll(); toast("Consulta agendada.");
   }
 }
@@ -2776,7 +2837,7 @@ function vFicha(){
   const lancs = (DB.lancamentos||[]).filter(l=>l.patientId===p.id).sort((a,b)=>b.vencimento.localeCompare(a.vencimento));
   const emAberto = lancs.filter(l=>!l.pagoEm).reduce((s,l)=>s+l.valor,0);
   const hoje = todayISO();
-  const proxima = consultas.filter(a=>a.date>=hoje && (a.status==="agendado"||a.status==="confirmado")).sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time))[0];
+  const proxima = consultas.filter(a=>a.date>=hoje && ['agendado','confirmado','chegou'].includes(a.status)).sort((a,b)=>(a.date+a.time).localeCompare(b.date+b.time))[0];
   const idade = p.birth ? Math.floor((new Date() - new Date(p.birth+"T00:00:00")) / 31557600000) : null;
   const alertas = [p.alergias&&`Alergia: ${p.alergias}`, p.medicacoes&&`Medicação: ${p.medicacoes}`, p.condicoesSistemicas&&p.condicoesSistemicas].filter(Boolean);
   return `

@@ -18,7 +18,7 @@ from binascii import crc_hqx
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import bcrypt
 import qrcode
@@ -29,7 +29,9 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import IntegrityError
+from models import ListaEspera
 from pywebpush import webpush, WebPushException
 from sqlalchemy import or_, text
 
@@ -885,7 +887,7 @@ def excluir_clinica(cid: int, request: Request):
         db.query(FeedbackSAC).filter(FeedbackSAC.clinicaId == cid).delete(synchronize_session=False)
         db.query(Usuario).filter(Usuario.clinicaId == cid).delete(synchronize_session=False)
         # Tabelas que referenciam profissionais.id — precisam sumir antes do Profissional
-        for Modelo in (Consulta, Tarefa, Lancamento, Evolucao, OdontogramaMarca, ConsentimentoMidia,
+        for Modelo in (ListaEspera, Consulta, Tarefa, Lancamento, Evolucao, OdontogramaMarca, ConsentimentoMidia,
                        DocumentoEmitido, MensagemChat, PushSubscription):
             db.query(Modelo).filter(Modelo.clinicaId == cid).delete(synchronize_session=False)
         db.query(Profissional).filter(Profissional.clinicaId == cid).delete(synchronize_session=False)
@@ -1251,6 +1253,11 @@ def _minutos(hhmm: str) -> int | None:
         return None
 
 
+def _lock_agenda(db, clinic_id):
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(73002, :clinic)"), {"clinic": clinic_id})
+
+
 def _consulta_conflitante(db, data: "ConsultaIn", clinica_id: int, exclude_id: str | None = None) -> Consulta | None:
     """Verifica se já existe consulta do MESMO profissional, na MESMA data,
     com horário sobreposto, DENTRO DA MESMA CLÍNICA. Retorna a consulta
@@ -1265,7 +1272,7 @@ def _consulta_conflitante(db, data: "ConsultaIn", clinica_id: int, exclude_id: s
     q = db.query(Consulta).filter(
         Consulta.profissionalId == data.profissionalId,
         Consulta.date == data.date,
-        Consulta.status != "cancelado",
+        Consulta.status.notin_(["cancelado", "faltou"]),
         Consulta.clinicaId == clinica_id,
     )
     if exclude_id:
@@ -1601,7 +1608,7 @@ def get_portal_paciente(token: str):
             db.query(Consulta)
             .filter(
                 Consulta.patientId == p.id, Consulta.clinicaId == p.clinicaId,
-                Consulta.date >= hoje, Consulta.status.in_(["agendado", "confirmado"]),
+                Consulta.date >= hoje, Consulta.status.in_(["agendado", "confirmado", "chegou"]),
             )
             .order_by(Consulta.date.asc(), Consulta.time.asc())
             .first()
@@ -2374,8 +2381,9 @@ class ConsultaIn(CRMModel):
     time: str
     duracaoMinutos: int = 60
     procedure: str = "Avaliação"
-    status: str = "agendado"
+    status: Literal["agendado", "confirmado", "chegou", "concluido", "faltou", "cancelado"] = "agendado"
     confirmSent: bool = False
+    waitlistId: str | None = None
 
 
 # IMPORTANTE: esta rota fica ANTES de qualquer rota /api/appointments/{aid}
@@ -2448,6 +2456,14 @@ def create_appointment(data: ConsultaIn, request: Request):
     quem = _usuario_logado(request)
     aid = data.id or _new_id()
     with SessionLocal() as db:
+        _lock_agenda(db, quem.clinicaId)
+        espera = None
+        if data.waitlistId:
+            if data.status not in ("agendado", "confirmado"):
+                raise HTTPException(422, "Agende uma consulta ativa para retirar o paciente da espera.")
+            espera = db.query(ListaEspera).filter(ListaEspera.id == data.waitlistId, ListaEspera.clinicaId == quem.clinicaId).with_for_update().first()
+            if not espera or espera.patientId != data.patientId:
+                raise HTTPException(409, "Entrada da lista indisponível. Atualize a agenda.")
         pac = db.get(Paciente, data.patientId)
         if not pac or pac.clinicaId != quem.clinicaId:
             raise HTTPException(404, "Paciente não encontrado")
@@ -2462,8 +2478,10 @@ def create_appointment(data: ConsultaIn, request: Request):
                 f"Conflito de horário: {nome} já está agendado às {conflito.time} "
                 f"({conflito.duracaoMinutos or 60} min) com este profissional.",
             )
-        a = Consulta(**{k: v for k, v in data.model_dump().items() if k != "id"}, id=aid, clinicaId=quem.clinicaId)
+        a = Consulta(**data.model_dump(exclude={"id", "waitlistId"}), id=aid, clinicaId=quem.clinicaId)
         db.add(a)
+        if espera:
+            db.delete(espera)
         db.commit()
         db.refresh(a)
         return _row(a)
@@ -2473,6 +2491,7 @@ def create_appointment(data: ConsultaIn, request: Request):
 def update_appointment(aid: str, data: ConsultaIn, request: Request):
     quem = _usuario_logado(request)
     with SessionLocal() as db:
+        _lock_agenda(db, quem.clinicaId)
         a = db.get(Consulta, aid)
         if not a or a.clinicaId != quem.clinicaId:
             raise HTTPException(404)
@@ -2488,7 +2507,7 @@ def update_appointment(aid: str, data: ConsultaIn, request: Request):
                 f"Conflito de horário: {nome} já está agendado às {conflito.time} "
                 f"({conflito.duracaoMinutos or 60} min) com este profissional.",
             )
-        for k, v in data.model_dump(exclude={"id"}).items():
+        for k, v in data.model_dump(exclude={"id", "waitlistId"}).items():
             setattr(a, k, v)
         db.commit()
         db.refresh(a)
@@ -2503,6 +2522,96 @@ def delete_appointment(aid: str, request: Request):
         if not a or a.clinicaId != quem.clinicaId:
             raise HTTPException(404)
         db.delete(a)
+        db.commit()
+
+
+class StatusConsultaIn(BaseModel):
+    status: Literal["agendado", "confirmado", "chegou", "concluido", "faltou", "cancelado"]
+    expectedStatus: str
+
+
+@app.patch("/api/appointments/{aid}/status")
+def quick_appointment_status(aid: str, data: StatusConsultaIn, request: Request):
+    quem = _usuario_logado(request)
+    with SessionLocal() as db:
+        _lock_agenda(db, quem.clinicaId)
+        a = db.query(Consulta).filter(Consulta.id == aid, Consulta.clinicaId == quem.clinicaId).with_for_update().first()
+        if not a:
+            raise HTTPException(404, "Consulta não encontrada.")
+        if a.status != data.expectedStatus:
+            raise HTTPException(409, "Esta consulta foi alterada por outra pessoa. Atualize a agenda.")
+        if a.status in ("cancelado", "faltou") and data.status not in ("cancelado", "faltou"):
+            if _consulta_conflitante(db, a, quem.clinicaId, exclude_id=aid):
+                raise HTTPException(409, "O horário já está ocupado. Edite a consulta para escolher outro horário.")
+        a.status = data.status
+        if data.status == "concluido":
+            p = db.query(Paciente).filter(Paciente.id == a.patientId, Paciente.clinicaId == quem.clinicaId).with_for_update().first()
+            if p and (not p.lastVisit or a.date > p.lastVisit):
+                p.lastVisit = a.date
+        db.commit()
+        return _row(a)
+
+
+class ListaEsperaIn(BaseModel):
+    patientId: str
+    profissionalId: int | None = None
+    procedure: str = Field(default="Avaliação", min_length=1, max_length=120)
+    preferencia: str = Field(default="", max_length=200)
+    notes: str = Field(default="", max_length=1000)
+    duracaoMinutos: int = Field(default=60, ge=15, le=720)
+    contatado: bool = False
+
+
+@app.get("/api/waitlist")
+def list_waitlist(request: Request):
+    quem = _usuario_logado(request)
+    with SessionLocal() as db:
+        return [_row(e) for e in db.query(ListaEspera).filter(ListaEspera.clinicaId == quem.clinicaId).order_by(ListaEspera.created_at, ListaEspera.id).all()]
+
+
+@app.post("/api/waitlist", status_code=201)
+def create_waitlist(data: ListaEsperaIn, request: Request):
+    quem = _usuario_logado(request)
+    with SessionLocal() as db:
+        _paciente_da_clinica(db, data.patientId, quem.clinicaId)
+        if not _prof_da_clinica(db, data.profissionalId, quem.clinicaId):
+            raise HTTPException(404, "Profissional não encontrado.")
+        entry = ListaEspera(**data.model_dump(), id=_new_id(), clinicaId=quem.clinicaId)
+        db.add(entry)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, "Este paciente já está na lista de espera.")
+        return _row(entry)
+
+
+@app.put("/api/waitlist/{eid}")
+def update_waitlist(eid: str, data: ListaEsperaIn, request: Request):
+    quem = _usuario_logado(request)
+    with SessionLocal() as db:
+        e = db.query(ListaEspera).filter(ListaEspera.id == eid, ListaEspera.clinicaId == quem.clinicaId).with_for_update().first()
+        if not e:
+            raise HTTPException(404, "Entrada não encontrada.")
+        if e.patientId != data.patientId:
+            raise HTTPException(422, "O paciente da entrada não pode ser alterado.")
+        _paciente_da_clinica(db, data.patientId, quem.clinicaId)
+        if not _prof_da_clinica(db, data.profissionalId, quem.clinicaId):
+            raise HTTPException(404, "Profissional não encontrado.")
+        for k, v in data.model_dump().items():
+            setattr(e, k, v)
+        db.commit()
+        return _row(e)
+
+
+@app.delete("/api/waitlist/{eid}", status_code=204)
+def delete_waitlist(eid: str, request: Request):
+    quem = _usuario_logado(request)
+    with SessionLocal() as db:
+        e = db.query(ListaEspera).filter(ListaEspera.id == eid, ListaEspera.clinicaId == quem.clinicaId).with_for_update().first()
+        if not e:
+            raise HTTPException(404, "Entrada não encontrada.")
+        db.delete(e)
         db.commit()
 
 
@@ -4019,7 +4128,7 @@ def list_retornos(request: Request):
         futuros = {
             a.patientId
             for a in db.query(Consulta).filter(
-                Consulta.date >= hoje, Consulta.status.in_(["agendado", "confirmado"]),
+                Consulta.date >= hoje, Consulta.status.in_(["agendado", "confirmado", "chegou"]),
                 Consulta.clinicaId == quem.clinicaId,
             ).all()
         }

@@ -13,6 +13,51 @@ from backup_service import GROUPS, export_records, include_files, restore_record
 
 
 class RegressionTests(unittest.TestCase):
+    def test_waitlist_validation_scope_and_duplicates(self):
+        self.error(404, main.create_waitlist, main.ListaEsperaIn(patientId="p2"), None)
+        self.error(404, main.create_waitlist, main.ListaEsperaIn(patientId="p1", profissionalId=2), None)
+        entry = main.create_waitlist(main.ListaEsperaIn(patientId="p1", profissionalId=1), None)
+        self.error(409, main.create_waitlist, main.ListaEsperaIn(patientId="p1"), None)
+        self.assertEqual(len(main.list_waitlist(None)), 1)
+        self.who.clinicaId = 2
+        self.assertEqual(main.list_waitlist(None), [])
+        self.error(404, main.update_waitlist, entry["id"], main.ListaEsperaIn(patientId="p2"), None)
+        self.error(404, main.delete_waitlist, entry["id"], None)
+
+    def test_waitlist_booking_is_atomic_and_cannot_be_reused(self):
+        entry = main.create_waitlist(main.ListaEsperaIn(patientId="p1", profissionalId=1), None)
+        data = main.ConsultaIn(patientId="p1", profissionalId=1, date="2026-10-04", time="10:15", waitlistId=entry["id"])
+        self.error(409, main.create_appointment, data, None)
+        self.assertEqual(len(main.list_waitlist(None)), 1)
+        data.time = "14:00"
+        appt = main.create_appointment(data, None)
+        self.assertEqual(appt["patientId"], "p1")
+        self.assertEqual(main.list_waitlist(None), [])
+        self.error(409, main.create_appointment, data, None)
+
+    def test_quick_status_is_scoped_and_updates_visit_atomically(self):
+        self.who.clinicaId = 2
+        self.error(404, main.quick_appointment_status, "a1", main.StatusConsultaIn(status="chegou", expectedStatus="agendado"), None)
+        self.who.clinicaId = 1
+        self.error(409, main.quick_appointment_status, "a1", main.StatusConsultaIn(status="chegou", expectedStatus="confirmado"), None)
+        main.quick_appointment_status("a1", main.StatusConsultaIn(status="chegou", expectedStatus="agendado"), None)
+        main.quick_appointment_status("a1", main.StatusConsultaIn(status="concluido", expectedStatus="chegou"), None)
+        with self.sessions() as db:
+            self.assertEqual(db.get(m.Paciente, "p1").lastVisit, "2026-10-04")
+
+    def test_waitlist_backup_roundtrip_and_older_backup(self):
+        main.create_waitlist(main.ListaEsperaIn(patientId="p1", profissionalId=1, preferencia="À tarde"), None)
+        with self.sessions() as db:
+            data = export_records(db, 1)
+        with self.sessions() as db:
+            restore_records(db, 2, data, lambda *_: None, lambda _: None)
+            entry = db.query(m.ListaEspera).filter_by(clinicaId=2).one()
+            self.assertNotEqual(entry.patientId, "p1")
+            self.assertEqual(entry.preferencia, "À tarde")
+        data.pop("lista_espera")
+        with self.sessions() as db:
+            restore_records(db, 2, data, lambda *_: None, lambda _: None, dry_run=True)
+
     def test_prontuario_duplicates_normalize_and_preserve_tenant_scope(self):
         with self.sessions() as db:
             db.get(m.Paciente, "p1").numProntuario = " 001 "

@@ -48,6 +48,8 @@ main{max-width:1440px;padding:34px 40px 48px;min-width:0}
 .actions-list span{flex:1;min-width:130px}
 .searchbar{margin-bottom:20px}
 .daynav{flex-wrap:wrap}
+.agenda-actions,.quick-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.p-chegou{background:var(--purple-bg);color:var(--purple);border-color:#ddd6fe}
 input,select,textarea{padding:11px 13px}
 .toast{bottom:24px}
 .tg-scroll{max-height:calc(100dvh - 290px)}

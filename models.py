@@ -1,6 +1,6 @@
 """Modelos do banco do CRM — versão 2.3 (+ identidade da clínica e marca da plataforma)"""
 from datetime import datetime
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, ForeignKey
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -80,6 +80,22 @@ class Consulta(Base):
     procedure: Mapped[str] = mapped_column(String(120), default="Avaliação")
     status: Mapped[str] = mapped_column(String(20), default="agendado")
     confirmSent: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ListaEspera(Base):
+    __tablename__ = "lista_espera"
+    __table_args__ = (UniqueConstraint("clinicaId", "patientId", name="uq_espera_clinica_paciente"),)
+    id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    clinicaId: Mapped[int] = mapped_column(Integer, ForeignKey("clinicas.id"))
+    patientId: Mapped[str] = mapped_column(String(20), ForeignKey("patients.id"))
+    profissionalId: Mapped[int | None] = mapped_column(Integer, ForeignKey("profissionais.id"), nullable=True)
+    procedure: Mapped[str] = mapped_column(String(120), default="Avaliação")
+    preferencia: Mapped[str] = mapped_column(String(200), default="")
+    notes: Mapped[str] = mapped_column(String(1000), default="")
+    duracaoMinutos: Mapped[int] = mapped_column(Integer, default=60)
+    contatado: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
 
 
