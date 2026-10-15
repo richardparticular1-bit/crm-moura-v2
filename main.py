@@ -214,6 +214,12 @@ def auth_status():
         return {"setup": db.query(Usuario).count() == 0}
 
 
+@app.get("/api/health")
+def health():
+    # Só atende após o startup; sem login, dados clínicos ou consulta ao banco.
+    return JSONResponse({"ready": True}, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/auth/setup", status_code=201)
 def auth_setup(data: SetupIn):
     """Cria a PRIMEIRA clínica e o PRIMEIRO usuário (superadmin da plataforma).

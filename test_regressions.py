@@ -13,6 +13,32 @@ from backup_service import GROUPS, export_records, include_files, restore_record
 
 
 class RegressionTests(unittest.TestCase):
+    def test_health_does_not_query_database(self):
+        with patch.object(main, 'SessionLocal', side_effect=AssertionError('Health consultou banco')):
+            response = main.health()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['cache-control'], 'no-store')
+
+    def test_startup_seeds_settings_in_batch_without_overwriting(self):
+        import database
+        with self.sessions() as db:
+            db.add(m.Config(clinicaId=1, key='inactivityMonths', value='12'))
+            db.commit()
+        statements=[]
+        def track(conn, cursor, statement, parameters, context, many):
+            if statement.lstrip().upper().startswith('SELECT'):
+                statements.append(statement)
+        event.listen(self.engine, 'before_cursor_execute', track)
+        try:
+            with patch.object(database, 'engine', self.engine), patch.object(database, 'SessionLocal', self.sessions), patch.object(database, 'DATABASE_URL', ''):
+                database.init_db()
+            self.assertEqual(len(statements), 2)
+            with self.sessions() as db:
+                self.assertEqual(db.get(m.Config, (1,'inactivityMonths')).value, '12')
+                self.assertEqual(db.get(m.Config, (2,'inactivityMonths')).value, database.DEFAULT_SETTINGS['inactivityMonths'])
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', track)
+
     def test_waitlist_validation_scope_and_duplicates(self):
         self.error(404, main.create_waitlist, main.ListaEsperaIn(patientId="p2"), None)
         self.error(404, main.create_waitlist, main.ListaEsperaIn(patientId="p1", profissionalId=2), None)

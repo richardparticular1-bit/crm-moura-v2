@@ -2,7 +2,7 @@
 import os
 import re
 from pathlib import Path
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, text, inspect
 from sqlalchemy.orm import sessionmaker
 from models import Base
 
@@ -59,7 +59,15 @@ DEFAULT_SETTINGS = {
 
 
 def init_db():
-    Base.metadata.create_all(bind=engine)
+    if DATABASE_URL:
+        # A produção já é provisionada por migração: uma consulta substitui a
+        # introspecção individual de cada tabela em cada despertar do Render.
+        existing = set(inspect(engine).get_table_names(schema=DATABASE_SCHEMA))
+        missing = set(Base.metadata.tables) - existing
+        if missing:
+            raise RuntimeError("Tabelas da v2 não provisionadas: " + ", ".join(sorted(missing)))
+    else:
+        Base.metadata.create_all(bind=engine)
     # Multi-tenant: settings agora tem chave composta (clinicaId, key).
     # Semeia os padrões para cada clínica existente que ainda não os tenha.
     # Se ainda não existe nenhuma clínica (sistema virgem, antes do setup),
@@ -67,8 +75,9 @@ def init_db():
     from models import Clinica, Config
     with SessionLocal() as db:
         clinicas = db.query(Clinica.id).all()
+        configured = set(db.query(Config.clinicaId, Config.key).all())
         for (cid,) in clinicas:
             for k, v in DEFAULT_SETTINGS.items():
-                if not db.get(Config, (cid, k)):
+                if (cid, k) not in configured:
                     db.add(Config(clinicaId=cid, key=k, value=v))
         db.commit()

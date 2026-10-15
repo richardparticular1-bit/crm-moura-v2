@@ -49,6 +49,8 @@ main{max-width:1440px;padding:34px 40px 48px;min-width:0}
 .searchbar{margin-bottom:20px}
 .daynav{flex-wrap:wrap}
 .agenda-actions,.quick-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.connection-banner{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:10px;padding:10px 16px;background:var(--teal-100);color:var(--teal-800);font-size:13px;text-align:center}
+.connection-banner[hidden]{display:none}
 .p-chegou{background:var(--purple-bg);color:var(--purple);border-color:#ddd6fe}
 input,select,textarea{padding:11px 13px}
 .toast{bottom:24px}

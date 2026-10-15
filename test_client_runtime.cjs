@@ -1,0 +1,28 @@
+const assert=require('assert/strict');
+const {Connection,DataCache,paths}=require('./frontend/client-runtime.js');
+(async()=>{
+ let calls=[],applied={},resets=0;
+ const cache=new DataCache(async path=>{calls.push(path);return path;},(k,v)=>applied[k]=v,()=>{resets++;applied={};});
+ cache.setScope('clinic-a');await cache.refresh();assert.equal(calls.length,13);
+ calls=[];cache.mutation('/waitlist/w1',{contatado:true});await cache.refresh();assert.deepEqual(calls,['/waitlist']);
+ calls=[];cache.mutation('/appointments/a1/status',{status:'confirmado'});await cache.refresh();assert.deepEqual(calls.sort(),['/appointments','/retornos']);
+ calls=[];cache.mutation('/appointments/a1/status',{status:'concluido'});await cache.refresh();assert(calls.includes('/patients'));assert(!calls.includes('/despesas'));
+ calls=[];cache.mutation('/appointments/a1/status',{status:'cancelado'});await cache.refresh();assert(calls.includes('/waitlist'));
+ calls=[];cache.mutation('/import');await cache.refresh();assert.equal(calls.length,13);
+ cache.setScope('clinic-b');assert.deepEqual(applied,{});assert.equal(resets,2);
+ let release;
+ const delayed=new DataCache(()=>new Promise(r=>release=r),()=>{throw Error('Dado de outra clínica aplicado');},()=>{});
+ delayed.setScope('a');delayed.ready=true;delayed.dirty=new Set(['patients']);const old=delayed.refresh();await Promise.resolve();delayed.setScope('b');release([]);assert((await old).obsolete);
+ let fail=false;
+ const partial=new DataCache(async path=>{if(fail&&path==='/waitlist')throw Error('offline');return [];},()=>{},()=>{});
+ partial.setScope('a');await partial.refresh();partial.invalidate(['waitlist']);fail=true;assert.equal((await partial.refresh()).failed.length,1);assert(partial.dirty.has('waitlist'));fail=false;assert.equal((await partial.refresh()).failed.length,0);
+ let now=1000,healthCalls=0,states=[];
+ const connection=new Connection({now:()=>now,sleep:async ms=>{now+=ms;},fetcher:async()=>({ok:++healthCalls>=3,status:503,json:async()=>({ready:true})}),onState:s=>states.push(s),budget:10000});
+ await Promise.all([connection.ready(),connection.ready(),connection.ready()]);assert.equal(healthCalls,3);assert.deepEqual(states,['waking','online']);
+ await connection.ready();assert.equal(healthCalls,3);now+=240001;await connection.ready();assert.equal(healthCalls,4);
+ const unavailable=new Connection({now:()=>now,sleep:async ms=>{now+=ms;},fetcher:async()=>({ok:false,status:503}),budget:2500});
+ await assert.rejects(unavailable.ready());assert.equal(unavailable.pending,null);
+ const offline=new Connection({isOnline:()=>false,fetcher:()=>{throw Error('Requisição indevida');}});
+ await assert.rejects(offline.ready(),/sem conexão/);
+ console.log('Cliente: atualização seletiva, importação, troca de clínica, falha parcial, reconexão compartilhada e limite de espera passaram.');
+})().catch(e=>{console.error(e);process.exit(1);});

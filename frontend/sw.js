@@ -1,5 +1,5 @@
-const CACHE = "crm-moura-v7";
-const ASSETS = ["/", "/static/appearance.js", "/static/layout.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
+const CACHE = "crm-moura-v8";
+const ASSETS = ["/", "/static/appearance.js", "/static/client-runtime.js", "/static/layout.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png"];
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE).then((cache) => cache.addAll(ASSETS)).catch(() => {})
@@ -15,22 +15,23 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 self.addEventListener("fetch", (event) => {
-  // Não intercepta chamadas de API — sempre busca a rede para dados atualizados
-  if (event.request.url.includes("/api/")) return;
-  // Só gerencia GET (POST/PUT/DELETE não são cacheáveis)
   if (event.request.method !== "GET") return;
-  event.respondWith(
-    fetch(event.request)
-      .then((response) => {
-        // Rede OK: atualiza a cópia em cache para o fallback offline ficar sempre atual
-        if (response && response.ok) {
-          const copy = response.clone();
-          caches.open(CACHE).then((cache) => cache.put(event.request, copy)).catch(() => {});
-        }
-        return response;
-      })
-      .catch(() => caches.match(event.request))
-  );
+  const url=new URL(event.request.url);
+  // Cache apenas da interface pública. Nunca API, imagens clínicas ou URLs assinadas.
+  if(url.origin!==self.location.origin||url.pathname.startsWith('/api/'))return;
+  const navigation=event.request.mode==='navigate'&&url.pathname==='/';
+  if(!navigation&&(!ASSETS.includes(url.pathname)||url.search))return;
+  const key=navigation?'/':url.pathname;
+  // Mostra a interface já instalada imediatamente; a rede desperta em paralelo.
+  const update=fetch(event.request).then(async response=>{
+    if(response.ok){
+      const valid=!navigation||(await response.clone().text()).includes('id="sidebar-brand"');
+      if(valid){const cache=await caches.open(CACHE);await cache.put(key,response.clone());}
+    }
+    return response;
+  });
+  event.waitUntil(update.then(()=>{},()=>{}));
+  event.respondWith(caches.open(CACHE).then(cache=>cache.match(key)).then(cached=>cached||update));
 });
 /* ── Push Notifications ── */
 self.addEventListener("push", (event) => {

@@ -69,3 +69,13 @@ A lista de espera fica em `crm_v2.lista_espera`, com paciente único por clínic
 A tabela foi provisionada por `schema-waitlist.sql`, tem RLS e não permite acesso de `anon`/`authenticated`. Os backups clínicos incluem a lista; arquivos antigos de versão 2 sem esse grupo continuam aceitos. A limitação de 8 MiB dos arquivos permanece.
 
 Na checagem de 15/10/2026, o Supabase apontou RLS desabilitado e permissões de leitura de `anon`/`authenticated` nas tabelas antigas `public.assinaturas_clinica`, `public.planos_saas` e `public.feedback_sac`. Esse achado é anterior às alterações da v2 e requer revisão separada do ambiente original. Referência: https://supabase.com/docs/guides/database/database-linter?lint=0013_rls_disabled_in_public
+
+## Fluidez e retomada após inatividade
+
+Depois da carga inicial, `client-runtime.js` invalida e recarrega somente os conjuntos afetados pela operação. Os testes de navegador confirmaram seis GETs depois de editar paciente, um depois de editar tarefa e dois depois de confirmar consulta, em vez dos treze anteriores. Conclusão, cancelamento e agendamento pela espera incluem as dependências adicionais necessárias. Importação e operações desconhecidas continuam invalidando a carga completa. O cache de dados existe apenas em memória, é separado por sessão e ignora respostas atrasadas de outra sessão.
+
+O cliente faz uma única verificação compartilhada de `/api/health` quando necessário, inclusive ao retornar à aba ou janela após inatividade. Esse endpoint não consulta o banco. Apenas essa leitura pode ser repetida, com espera máxima de 90 segundos. Gravações e uploads não são repetidos automaticamente. A interface indica reconexão, salvamento e resultado incerto; formulários permanecem disponíveis após falhas.
+
+O service worker entrega a interface instalada pelo cache enquanto atualiza os arquivos estáticos em paralelo. Somente a interface e os recursos listados são cacheados; respostas da API, arquivos clínicos e URLs externas não são armazenados. Não há ping periódico para impedir a suspensão do plano gratuito.
+
+No PostgreSQL, a inicialização verifica as tabelas provisionadas em uma única consulta e carrega as chaves das configurações em lote. O teste com o usuário da aplicação confirmou três SELECTs em 2,24 segundos a partir do ambiente local, dentro de uma transação desfeita. Esse tempo não representa uma medição do despertar completo do Render. O plano gratuito continua sujeito à suspensão; o primeiro acesso sem interface em cache ainda depende do servidor despertar.
