@@ -31,7 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
-from models import ListaEspera
+from models import CadastroHistorico, ListaEspera
 from pywebpush import webpush, WebPushException
 from sqlalchemy import or_, text
 
@@ -880,6 +880,7 @@ def excluir_clinica(cid: int, request: Request):
 
         dump = _dump_data(db, cid)  # snapshot final, devolvido pro superadmin baixar
 
+        db.query(CadastroHistorico).filter_by(clinica_id=cid).delete(synchronize_session=False)
         # Ordem importa: quem referencia (FK real) precisa sumir antes de quem é referenciado.
         db.query(OrcamentoItem).filter(OrcamentoItem.clinicaId == cid).delete(synchronize_session=False)
         db.query(ConsentimentoOrcamento).filter(ConsentimentoOrcamento.clinicaId == cid).delete(synchronize_session=False)
@@ -1407,7 +1408,8 @@ def _prontuario_key(value: str) -> str:
     return (value.lstrip("0") or "0") if re.fullmatch(r"[0-9]+", value) else value
 
 
-def _prontuario_duplicado(db, clinica_id: int, num_prontuario: str, exclude_id: str | None = None) -> Paciente | None:
+def _prontuario_duplicado(db, clinica_id: int, num_prontuario: str, exclude_id: str | None = None,
+                          history_id: str | None = None) -> Paciente | CadastroHistorico | None:
     """Retorna o paciente que já usa esse número de prontuário na mesma
     clínica, ou None se estiver livre. Número vazio nunca é considerado
     duplicado — "ainda não atribuído" é um estado válido."""
@@ -1420,7 +1422,13 @@ def _prontuario_duplicado(db, clinica_id: int, num_prontuario: str, exclude_id: 
     q = db.query(Paciente).filter(Paciente.clinicaId == clinica_id)
     if exclude_id:
         q = q.filter(Paciente.id != exclude_id)
-    return next((p for p in q.all() if _prontuario_key(p.numProntuario) == num), None)
+    found = next((p for p in q.all() if _prontuario_key(p.numProntuario) == num), None)
+    if found:
+        return found
+    reserved = db.query(CadastroHistorico).filter_by(clinica_id=clinica_id, prontuario_normalizado=num, estado="provisorio")
+    if history_id:
+        reserved = reserved.filter(CadastroHistorico.id != history_id)
+    return reserved.one_or_none()
 
 
 @app.post("/api/patients", status_code=201)
@@ -1428,10 +1436,12 @@ def create_patient(data: PacienteIn, request: Request):
     data.numProntuario = data.numProntuario.strip()
     quem = _usuario_logado(request)
     pid = data.id or _new_id()
+    if pid.startswith("hp_"):
+        raise HTTPException(422, "Identificador reservado para histórico provisório.")
     with SessionLocal() as db:
         dup = _prontuario_duplicado(db, quem.clinicaId, data.numProntuario)
         if dup:
-            raise HTTPException(409, f"Número de prontuário já usado por {dup.name}.")
+            raise HTTPException(409, "Número de prontuário já registrado ou reservado.")
         plano = _plano_da_clinica(db, quem.clinicaId)
         if plano and plano.limitePacientes is not None:
             total = db.query(Paciente).filter(Paciente.clinicaId == quem.clinicaId).count()
@@ -1444,6 +1454,124 @@ def create_patient(data: PacienteIn, request: Request):
         return _row(p)
 
 
+class HistoricoIn(CRMModel):
+    nome: str = Field(min_length=3, max_length=150)
+    prontuario: str = Field(pattern=r"^[0-9]{1,30}$")
+    origem_chave: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class HistoricoRevisaoIn(CRMModel):
+    identidade_confirmada: Literal[True]
+
+
+def _historico_admin(request):
+    user = _usuario_logado(request)
+    if not (user.isClinicaAdmin or user.isSuperAdmin):
+        raise HTTPException(403, "Revisão disponível apenas à administração da clínica.")
+    return user
+
+
+def _historico_lock(db, clinic_id):
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(73001, :clinic)"), {"clinic": clinic_id})
+
+
+def _historico_pelo_id(db, clinic_id, hid):
+    found = db.query(CadastroHistorico).filter_by(clinica_id=clinic_id, id=hid).with_for_update().one_or_none()
+    if not found:
+        raise HTTPException(404, "Cadastro histórico não encontrado.")
+    return found
+
+
+def _historico_nome(value):
+    stripped = unicodedata.normalize("NFKD", value.casefold())
+    return " ".join(re.findall(r"[a-z0-9]+", "".join(c for c in stripped if not unicodedata.combining(c))))
+
+
+def _historico_conflito(db, clinic_id, name, chart, history_id=None):
+    if _prontuario_duplicado(db, clinic_id, chart, history_id=history_id):
+        raise HTTPException(409, "Número já cadastrado ou reservado.")
+    name_key = _historico_nome(name)
+    regular = db.query(Paciente.name).filter_by(clinicaId=clinic_id).all()
+    staged = db.query(CadastroHistorico.nome).filter_by(clinica_id=clinic_id, estado="provisorio")
+    if history_id:
+        staged = staged.filter(CadastroHistorico.id != history_id)
+    if any(_historico_nome(existing) == name_key for (existing,) in [*regular, *staged.all()]):
+        raise HTTPException(409, "Nome correspondente em cadastro existente. Revise a identidade.")
+
+
+@app.get("/api/historicos-provisorios")
+def listar_historicos_provisorios(request: Request):
+    user = _historico_admin(request)
+    with SessionLocal() as db:
+        query = db.query(CadastroHistorico).filter_by(clinica_id=user.clinicaId, estado="provisorio")
+        return [_row(row) for row in query.order_by(CadastroHistorico.nome).all()]
+
+
+@app.post("/api/historicos-provisorios", status_code=201)
+def criar_historico_provisorio(data: HistoricoIn, request: Request):
+    user = _historico_admin(request)
+    name = " ".join(data.nome.split())
+    if len(_historico_nome(name).split()) < 2 or not all(c.isalpha() or c in " '-’" for c in name):
+        raise HTTPException(422, "Informe o nome completo do cadastro histórico.")
+    with SessionLocal() as db:
+        _historico_lock(db, user.clinicaId)
+        same = db.query(CadastroHistorico).filter_by(clinica_id=user.clinicaId, origem_chave=data.origem_chave).one_or_none()
+        if same:
+            if same.estado != "provisorio" or (same.nome, same.prontuario) != (name, data.prontuario):
+                raise HTTPException(409, "Operação histórica já utilizada.")
+            return _row(same)
+        _historico_conflito(db, user.clinicaId, name, data.prontuario)
+        record = CadastroHistorico(id="hp_" + secrets.token_hex(8), clinica_id=user.clinicaId,
+                                   nome=name, origem_chave=data.origem_chave, prontuario=data.prontuario,
+                                   prontuario_normalizado=_prontuario_key(data.prontuario), criado_por=user.id)
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+        return _row(record)
+
+
+@app.post("/api/historicos-provisorios/{hid}/confirmar")
+def confirmar_historico_provisorio(hid: str, data: HistoricoRevisaoIn, request: Request):
+    user = _historico_admin(request)
+    with SessionLocal() as db:
+        _historico_lock(db, user.clinicaId)
+        record = _historico_pelo_id(db, user.clinicaId, hid)
+        if record.estado != "provisorio":
+            raise HTTPException(409, "Cadastro histórico já revisado.")
+        _historico_conflito(db, user.clinicaId, record.nome, record.prontuario, record.id)
+        plano = _plano_da_clinica(db, user.clinicaId)
+        if plano and plano.limitePacientes is not None:
+            if db.query(Paciente).filter_by(clinicaId=user.clinicaId).count() >= plano.limitePacientes:
+                raise HTTPException(403, "Limite de pacientes atingido.")
+        patient = Paciente(id=_new_id(), clinicaId=user.clinicaId, name=record.nome, numProntuario=record.prontuario)
+        db.add(patient)
+        db.flush()
+        record.estado = "confirmado"
+        record.paciente_id = patient.id
+        record.revisado_por = user.id
+        record.revisado_em = datetime.now()
+        db.commit()
+        return {"estado": "confirmado", "paciente_id": patient.id}
+
+
+@app.post("/api/historicos-provisorios/{hid}/cancelar")
+def cancelar_historico_provisorio(hid: str, request: Request):
+    user = _historico_admin(request)
+    with SessionLocal() as db:
+        _historico_lock(db, user.clinicaId)
+        record = _historico_pelo_id(db, user.clinicaId, hid)
+        if record.estado == "cancelado":
+            return {"estado": "cancelado"}
+        if record.estado != "provisorio" or record.paciente_id:
+            raise HTTPException(409, "Cadastro confirmado não pode ser revertido por esta operação.")
+        record.estado = "cancelado"
+        record.revisado_por = user.id
+        record.revisado_em = datetime.now()
+        db.commit()
+        return {"estado": "cancelado"}
+
+
 @app.put("/api/patients/{pid}")
 def update_patient(pid: str, data: PacienteIn, request: Request):
     data.numProntuario = data.numProntuario.strip()
@@ -1454,7 +1582,7 @@ def update_patient(pid: str, data: PacienteIn, request: Request):
             raise HTTPException(404, "Paciente não encontrado")
         dup = _prontuario_duplicado(db, quem.clinicaId, data.numProntuario, exclude_id=pid)
         if dup:
-            raise HTTPException(409, f"Número de prontuário já usado por {dup.name}.")
+            raise HTTPException(409, "Número de prontuário já registrado ou reservado.")
         for k, v in data.model_dump(exclude={"id"}).items():
             setattr(p, k, v)
         db.commit()

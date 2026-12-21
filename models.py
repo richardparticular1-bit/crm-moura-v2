@@ -1,6 +1,6 @@
 """Modelos do banco do CRM — versão 2.3 (+ identidade da clínica e marca da plataforma)"""
 from datetime import datetime
-from sqlalchemy import Boolean, DateTime, Integer, String, Text, ForeignKey, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, ForeignKey, UniqueConstraint, CheckConstraint, Index, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -135,6 +135,29 @@ class MensagemChat(Base):
     canal: Mapped[str] = mapped_column(String(60), default="geral")
     conteudo: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class CadastroHistorico(Base):
+    __tablename__ = "cadastros_historicos"
+    __table_args__ = (
+        UniqueConstraint("clinica_id", "origem_chave", name="uq_historicos_origem"),
+        CheckConstraint("estado IN ('provisorio', 'confirmado', 'cancelado')", name="ck_historicos_estado"),
+        Index("uq_historicos_prontuario_aberto", "clinica_id", "prontuario_normalizado", unique=True,
+              postgresql_where=text("estado = 'provisorio'"), sqlite_where=text("estado = 'provisorio'")),
+    )
+
+    id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    clinica_id: Mapped[int] = mapped_column(ForeignKey("clinicas.id"))
+    origem_chave: Mapped[str] = mapped_column(String(32))
+    nome: Mapped[str] = mapped_column(String(150))
+    prontuario: Mapped[str] = mapped_column(String(30))
+    prontuario_normalizado: Mapped[str] = mapped_column(String(30))
+    estado: Mapped[str] = mapped_column(String(16), default="provisorio")
+    criado_por: Mapped[int] = mapped_column(Integer)
+    criado_em: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    revisado_por: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    revisado_em: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    paciente_id: Mapped[str | None] = mapped_column(ForeignKey("patients.id", ondelete="SET NULL"), nullable=True)
 
 
 class Clinica(Base):

@@ -558,6 +558,7 @@ function calc(){
 const NAV = [
   {id:"dash",label:"Painel",ic:IC.dash},
   {id:"patients",label:"Pacientes",ic:IC.users},
+  {id:"historicos",label:"Históricos provisórios",ic:IC.doc,clinicAdmin:true},
   {id:"agenda",label:"Agenda",ic:IC.cal},
   {id:"financeiro",label:"Financeiro",ic:IC.money,badge:"financeiro"},
   {id:"orcamentos",label:"Orçamentos",ic:IC.doc,badge:"orcamentos"},
@@ -585,6 +586,7 @@ function go(tab){
     reloadChat();
     CHAT_POLL = setInterval(reloadChat, 5000);
   }
+  if(tab==="historicos") carregarHistoricos();
   if(tab==="clinicas") carregarClinicasAdmin();
   if(tab==="settings") carregarMeuFeedback();
   if(tab==="feedback") carregarFeedbackAdmin();
@@ -602,9 +604,42 @@ document.addEventListener('keydown',event=>{
 });
 
 /* ── render principal ── */
+let historicos = {session:"", rows:[], loaded:false, failed:false};
+async function carregarHistoricos(){
+  const session=AUTH_TOKEN; historicos={session,rows:[],loaded:false,failed:false};
+  try{const rows=await api("GET","/historicos-provisorios"); if(session===AUTH_TOKEN) historicos={session,rows,loaded:true,failed:false};}
+  catch(error){if(session===AUTH_TOKEN) historicos={session,rows:[],loaded:true,failed:true};}
+  if(session===AUTH_TOKEN && TAB==="historicos") render();
+}
+function vHistoricos(){
+  if(!AUTH_IS_CLINICAADMIN) return header("Históricos provisórios","Acesso restrito à administração.");
+  const head=header("Históricos provisórios","Revise a ficha original antes de confirmar a identidade.");
+  if(historicos.session!==AUTH_TOKEN || !historicos.loaded) return head+"<p>Carregando…</p>";
+  if(historicos.failed) return head+'<p>Não foi possível carregar a fila.</p><button class="btn" onclick="carregarHistoricos()">Tentar novamente</button>';
+  if(!historicos.rows.length) return head+"<p>Nenhum cadastro aguarda confirmação documental.</p>";
+  return head+historicos.rows.map(row=>`<div class="card"><div class="row">
+    <div class="grow"><strong>${esc(row.nome)}</strong><div class="meta">Prontuário ${esc(row.prontuario)} · Pendente de confirmação documental</div></div>
+    <button class="btn sm" onclick="revisarHistorico(event,'${escJS(row.id)}',true)">Confirmar identidade</button>
+    <button class="btn ghost sm" onclick="revisarHistorico(event,'${escJS(row.id)}',false)">Cancelar provisório</button>
+  </div></div>`).join("");
+}
+async function revisarHistorico(event,id,confirmar){
+  const button=event.currentTarget;
+  const message=confirmar?"Confirme somente após confrontar a identidade com a ficha original. Ativar cadastro clínico?":"Cancelar este cadastro provisório?";
+  if(!window.confirm(message)) return;
+  button.disabled=true;
+  try {
+    await api("POST","/historicos-provisorios/"+encodeURIComponent(id)+(confirmar?"/confirmar":"/cancelar"),
+      confirmar?{identidade_confirmada:true}:undefined);
+    if(confirmar) await reloadAll();
+    await carregarHistoricos();
+  } finally {button.disabled=false;}
+}
+
+
 function render(){
   const C = calc();
-  const allowedNav=NAV.filter(n=>!n.superadmin || AUTH_IS_SUPERADMIN);
+  const allowedNav=NAV.filter(n=>(!n.superadmin || AUTH_IS_SUPERADMIN) && (!n.clinicAdmin || AUTH_IS_CLINICAADMIN));
   const primaryNav=new Set(['dash','agenda','patients','financeiro']);
   const navButton=n=>{
     const b = n.badge && C.badges[n.badge]>0 ? `<span class="badge">${C.badges[n.badge]}</span>` : "";
@@ -614,7 +649,7 @@ function render(){
   document.getElementById("nav").innerHTML=allowedNav.filter(n=>primaryNav.has(n.id)).map(navButton).join('')+`<details class="nav-more ${primaryNav.has(TAB)?'':'is-active'}"><summary>Mais ${IC.down||'⌄'}</summary><div class="nav-more-panel">${secondaryNav.map(navButton).join('')}</div></details>`;
   document.getElementById('account-name').textContent=AUTH_NOME||'Minha conta';
   document.getElementById('account-avatar').textContent=initials(AUTH_NOME||'M');
-  const views = { dash:vDash, patients:vPatients, agenda:vAgenda, financeiro:vFinanceiro, orcamentos:vOrcamentos, gastos:vGastos, ficha:vFicha, confirm:vConfirm, reactivate:vReactivate,
+  const views = { dash:vDash, patients:vPatients, historicos:vHistoricos, agenda:vAgenda, financeiro:vFinanceiro, orcamentos:vOrcamentos, gastos:vGastos, ficha:vFicha, confirm:vConfirm, reactivate:vReactivate,
     retornos:vRetornos, relatorios:vRelatorios, anamnese:vAnamneseRemota, clinicas:vClinicas, feedback:vFeedbackAdmin,
     survey:vSurvey, review:vReview, tarefas:vTarefas, chat:vChat, profissionais:vProfissionais, settings:vSettings };
   document.getElementById("main").innerHTML = views[TAB](C);
