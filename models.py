@@ -160,6 +160,24 @@ class CadastroHistorico(Base):
     paciente_id: Mapped[str | None] = mapped_column(ForeignKey("patients.id", ondelete="SET NULL"), nullable=True)
 
 
+class EvidenciaHistorica(Base):
+    __tablename__ = "evidencias_historicas"
+    __table_args__ = (
+        UniqueConstraint("historico_id", "campo", "valor", "fonte_sha256", "pagina", "origem", name="uq_evidencia_historica"),
+        CheckConstraint("estado IN ('historico_legivel', 'candidato_duvidoso', 'confirmado_pelo_paciente')", name="ck_evidencia_estado"),
+    )
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    historico_id: Mapped[str] = mapped_column(ForeignKey("cadastros_historicos.id", ondelete="CASCADE"), index=True)
+    campo: Mapped[str] = mapped_column(String(30))
+    valor: Mapped[str] = mapped_column(String(500))
+    fonte_sha256: Mapped[str] = mapped_column(String(64))
+    pagina: Mapped[int] = mapped_column(Integer)
+    estado: Mapped[str] = mapped_column(String(30))
+    origem: Mapped[str] = mapped_column(String(16), default="ocr")
+    confirmado_por: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    confirmado_em: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class Clinica(Base):
     """Tenant do sistema multi-clínica. Cada clínica enxerga apenas seus próprios dados."""
     __tablename__ = "clinicas"

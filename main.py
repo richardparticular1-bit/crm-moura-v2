@@ -31,7 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
-from models import CadastroHistorico, ListaEspera
+from models import CadastroHistorico, EvidenciaHistorica, ListaEspera
 from pywebpush import webpush, WebPushException
 from sqlalchemy import or_, text
 
@@ -1570,6 +1570,98 @@ def cancelar_historico_provisorio(hid: str, request: Request):
         record.revisado_em = datetime.now()
         db.commit()
         return {"estado": "cancelado"}
+
+
+class EvidenciaHistoricaIn(CRMModel):
+    campo: Literal["telefone", "nascimento", "ultima_visita", "cpf", "rg", "endereco", "email", "responsavel"]
+    valor: str = Field(min_length=1, max_length=500)
+    fonte_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pagina: int = Field(ge=1)
+    estado: Literal["historico_legivel", "candidato_duvidoso"]
+
+
+class EvidenciaConfirmacaoIn(CRMModel):
+    confirmado_pelo_paciente: Literal[True]
+
+
+@app.post("/api/historicos-provisorios/{hid}/evidencias")
+def inserir_evidencia(hid: str, data: EvidenciaHistoricaIn, request: Request):
+    user = _historico_admin(request)
+    with SessionLocal() as db:
+        historic = _historico_pelo_id(db, user.clinicaId, hid)
+        if historic.estado != "provisorio":
+            raise HTTPException(409, "Registro fora da fila provisória.")
+        values = data.model_dump(exclude={"estado"})
+        if not data.valor.strip():
+            raise HTTPException(422, "Valor vazio.")
+        item = db.query(EvidenciaHistorica).filter_by(historico_id=hid, origem="ocr", **values).one_or_none()
+        if item:
+            return _row(item)
+        item = EvidenciaHistorica(id=secrets.token_hex(16), historico_id=hid, estado=data.estado, **values)
+        db.add(item)
+        db.commit()
+        db.refresh(item)
+        return _row(item)
+
+
+@app.get("/api/historicos-provisorios/telefones")
+def pesquisar_telefones_historicos(request: Request, q: str = ""):
+    user = _historico_admin(request)
+    term = q.strip().casefold()[:150]
+    with SessionLocal() as db:
+        query = db.query(EvidenciaHistorica, CadastroHistorico).join(CadastroHistorico, EvidenciaHistorica.historico_id == CadastroHistorico.id)
+        query = query.filter(CadastroHistorico.clinica_id == user.clinicaId, CadastroHistorico.estado == "provisorio",
+                             EvidenciaHistorica.campo == "telefone")
+        return [{"historico_id": h.id, "nome": h.nome, "prontuario": h.prontuario, **_row(e)}
+                for e, h in query.order_by(CadastroHistorico.nome, EvidenciaHistorica.id)
+                if not term or term in f"{h.nome} {h.prontuario} {e.valor}".casefold()]
+
+
+@app.post("/api/historicos-provisorios/{hid}/evidencias/{eid}/confirmar")
+def confirmar_evidencia(hid: str, eid: str, data: EvidenciaConfirmacaoIn, request: Request):
+    user = _historico_admin(request)
+    with SessionLocal() as db:
+        historic = _historico_pelo_id(db, user.clinicaId, hid)
+        if historic.estado != "provisorio":
+            raise HTTPException(409, "Registro fora da fila provisória.")
+        item = db.query(EvidenciaHistorica).filter_by(historico_id=hid, id=eid).one_or_none()
+        if not item:
+            raise HTTPException(404, "Evidência não encontrada.")
+        if item.estado != "confirmado_pelo_paciente":
+            item.estado = "confirmado_pelo_paciente"
+            item.confirmado_por = user.id
+            item.confirmado_em = datetime.now()
+            db.commit()
+            db.refresh(item)
+        return _row(item)
+
+
+class TranscricaoHistoricaIn(CRMModel):
+    fonte_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pagina: int = Field(ge=1)
+    campos: dict[Literal["telefone","nascimento","cpf","rg","endereco","email","responsavel","ultima_visita"], list[str]]
+
+
+@app.put("/api/historicos-provisorios/{hid}/transcricao")
+def salvar_transcricao_historica(hid: str, data: TranscricaoHistoricaIn, request: Request):
+    user = _historico_admin(request)
+    normalized = {k: list(dict.fromkeys(v.strip() for v in values if v.strip())) for k, values in data.campos.items()}
+    if not normalized or not any(normalized.values()) or any(len(values)>12 or any(len(v)>500 for v in values) for values in normalized.values()):
+        raise HTTPException(422, "Informe um valor cadastral válido.")
+    with SessionLocal() as db:
+        historic = _historico_pelo_id(db, user.clinicaId, hid)
+        if historic.estado != "provisorio":
+            raise HTTPException(409, "Registro fora da fila provisória.")
+        for campo, values in normalized.items():
+            manual = db.query(EvidenciaHistorica).filter_by(historico_id=hid, campo=campo, origem="manual")
+            preserved={e.valor for e in manual.filter_by(estado="confirmado_pelo_paciente")}
+            manual.filter_by(estado="historico_legivel").delete(synchronize_session=False)
+            for v in values:
+                if v not in preserved:
+                    db.add(EvidenciaHistorica(id=secrets.token_hex(16),historico_id=hid,campo=campo,valor=v,
+                           fonte_sha256=data.fonte_sha256,pagina=data.pagina,estado="historico_legivel",origem="manual"))
+        db.commit()
+        return {"ok":True,"estado":"historico_legivel","historico_id":hid,"campos":list(normalized)}
 
 
 @app.put("/api/patients/{pid}")
