@@ -29,6 +29,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 from models import CadastroHistorico, EvidenciaHistorica, ListaEspera
@@ -1396,11 +1397,19 @@ class PacienteIn(CRMModel):
     condicoesSistemicas: str = ""
 
 
+def _pacientes_com_historico(db, clinica_id):
+    return db.query(CadastroHistorico.paciente_id).filter(
+        CadastroHistorico.clinica_id == clinica_id, CadastroHistorico.estado == "confirmado",
+        CadastroHistorico.paciente_id.isnot(None))
+
+
 @app.get("/api/patients")
 def list_patients(request: Request):
     quem = _usuario_logado(request)
     with SessionLocal() as db:
-        return [_row(p) for p in db.query(Paciente).filter(Paciente.clinicaId == quem.clinicaId).order_by(Paciente.name).all()]
+        suspended = {pid for (pid,) in _pacientes_com_historico(db, quem.clinicaId)}
+        return [{**_row(p), "automacoesSuspensas": p.id in suspended}
+                for p in db.query(Paciente).filter(Paciente.clinicaId == quem.clinicaId).order_by(Paciente.name)]
 
 
 def _prontuario_key(value: str) -> str:
@@ -1508,6 +1517,43 @@ def listar_historicos_provisorios(request: Request):
         return [_row(row) for row in query.order_by(CadastroHistorico.nome).all()]
 
 
+CAMPOS_HISTORICOS = frozenset(("telefone", "nascimento", "ultima_visita", "cpf", "rg", "endereco", "email", "responsavel"))
+
+
+@app.get("/api/historicos-provisorios/gestao")
+def listar_gestao_historica(request: Request, q: str = "", filtro: Literal["todos", "preenchidos", "incompletos", "pendentes"] = "todos"):
+    user = _historico_admin(request)
+    term = q.strip()[:150]
+    name_key = _historico_nome(term)
+    digits = re.sub(r"\D", "", term) if re.fullmatch(r"[0-9+().\s-]+", term) else ""
+    with SessionLocal() as db:
+        histories = db.query(CadastroHistorico).filter_by(clinica_id=user.clinicaId, estado="provisorio")
+        evidence = db.query(EvidenciaHistorica.historico_id, EvidenciaHistorica.campo, EvidenciaHistorica.estado, EvidenciaHistorica.valor).join(
+            CadastroHistorico, CadastroHistorico.id == EvidenciaHistorica.historico_id
+        ).filter(CadastroHistorico.clinica_id == user.clinicaId, CadastroHistorico.estado == "provisorio")
+        fields: dict[str, set[str]] = {}
+        phone_matches = set()
+        for hid, field, state, value in evidence:
+            if state in {"historico_legivel", "confirmado_pelo_paciente"}:
+                fields.setdefault(hid, set()).add(field)
+            if digits and field == "telefone" and digits in re.sub(r"\D", "", value):
+                phone_matches.add(hid)
+        result = []
+        for history in histories.order_by(CadastroHistorico.nome, CadastroHistorico.id):
+            filled = fields.get(history.id, set()) & CAMPOS_HISTORICOS
+            matches = {"todos": True, "preenchidos": bool(filled), "incompletos": 0 < len(filled) < len(CAMPOS_HISTORICOS), "pendentes": not filled}
+            if not matches[filtro]:
+                continue
+            if term and not (
+                (name_key and name_key in _historico_nome(history.nome)) or
+                (digits and digits in history.prontuario) or history.id in phone_matches
+            ):
+                continue
+            result.append({"id": history.id, "nome": history.nome, "prontuario": history.prontuario,
+                           "campos_preenchidos": len(filled)})
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/historicos-provisorios", status_code=201)
 def criar_historico_provisorio(data: HistoricoIn, request: Request):
     user = _historico_admin(request)
@@ -1540,6 +1586,20 @@ def confirmar_historico_provisorio(hid: str, data: HistoricoRevisaoIn, request: 
         if record.estado != "provisorio":
             raise HTTPException(409, "Cadastro histórico já revisado.")
         _historico_conflito(db, user.clinicaId, record.nome, record.prontuario, record.id)
+        evidence = db.query(EvidenciaHistorica).filter_by(historico_id=record.id)
+        cpf_keys = {re.sub(r"\D", "", row.valor) for row in evidence.filter_by(campo="cpf")
+                    if row.estado != "candidato_duvidoso"}
+        cpf_keys.discard("")
+        if len(cpf_keys) > 1:
+            raise HTTPException(409, "Há CPFs divergentes no histórico. Revise os dados antes da incorporação.")
+        if cpf_keys:
+            existing = db.query(Paciente.cpf).filter_by(clinicaId=user.clinicaId)
+            provisional = db.query(EvidenciaHistorica.valor).join(CadastroHistorico).filter(
+                CadastroHistorico.clinica_id == user.clinicaId, CadastroHistorico.estado == "provisorio",
+                CadastroHistorico.id != record.id, EvidenciaHistorica.campo == "cpf",
+                EvidenciaHistorica.estado != "candidato_duvidoso")
+            if any(re.sub(r"\D", "", value or "") in cpf_keys for (value,) in (*existing.all(), *provisional.all())):
+                raise HTTPException(409, "CPF também registrado em outro cadastro. Identidade exige revisão.")
         plano = _plano_da_clinica(db, user.clinicaId)
         if plano and plano.limitePacientes is not None:
             if db.query(Paciente).filter_by(clinicaId=user.clinicaId).count() >= plano.limitePacientes:
@@ -1553,6 +1613,19 @@ def confirmar_historico_provisorio(hid: str, data: HistoricoRevisaoIn, request: 
         record.revisado_em = datetime.now()
         db.commit()
         return {"estado": "confirmado", "paciente_id": patient.id}
+
+
+@app.get("/api/patients/{pid}/dados-cadastrais-historicos")
+def dados_historicos_do_paciente(pid: str, request: Request):
+    user = _historico_admin(request)
+    with SessionLocal() as db:
+        if not db.query(Paciente.id).filter_by(clinicaId=user.clinicaId, id=pid).first():
+            raise HTTPException(404, "Paciente não encontrado.")
+        rows = db.query(EvidenciaHistorica).join(CadastroHistorico).filter(
+            CadastroHistorico.clinica_id == user.clinicaId, CadastroHistorico.paciente_id == pid,
+            CadastroHistorico.estado == "confirmado"
+        ).order_by(EvidenciaHistorica.campo, EvidenciaHistorica.id)
+        return JSONResponse(jsonable_encoder([_row(row) for row in rows]), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/historicos-provisorios/{hid}/cancelar")
@@ -3104,7 +3177,9 @@ def aniversariantes_hoje(request: Request):
     from datetime import date
     hoje = date.today().strftime("%m-%d")
     with SessionLocal() as db:
-        pacientes = db.query(Paciente).filter(Paciente.birth.isnot(None), Paciente.clinicaId == quem.clinicaId).all()
+        pacientes = db.query(Paciente).filter(
+            Paciente.birth.isnot(None), Paciente.clinicaId == quem.clinicaId,
+            Paciente.id.not_in(_pacientes_com_historico(db, quem.clinicaId).statement)).all()
         result = []
         for p in pacientes:
             if p.birth and len(p.birth) == 10:
@@ -3280,7 +3355,8 @@ def checar_consultas_proximas():
             janela_inicio = agora + timedelta(minutes=max(0, lembrete_min - 5))
 
             candidatas = db.query(Consulta).filter(
-                Consulta.status.in_(["agendado", "confirmado"]), Consulta.clinicaId == cid
+                Consulta.status.in_(["agendado", "confirmado"]), Consulta.clinicaId == cid,
+                Consulta.patientId.not_in(_pacientes_com_historico(db, cid).statement)
             ).all()
             for a in candidatas:
                 try:

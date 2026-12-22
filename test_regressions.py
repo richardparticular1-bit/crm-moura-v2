@@ -1,4 +1,5 @@
 import copy
+import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,6 +14,54 @@ from backup_service import GROUPS, export_records, include_files, restore_record
 
 
 class RegressionTests(unittest.TestCase):
+    def test_historical_management_incorporation_and_cancellation(self):
+        def create(name, chart, key):
+            return main.criar_historico_provisorio(main.HistoricoIn(
+                nome=name, prontuario=chart, origem_chave=key*32), None)["id"]
+
+        hid = create("Ficha Sintetica", "0071", "a")
+        pending = create("Pendente Sintetico", "0072", "c")
+        fields = {field: [f"Valor {field}"] for field in main.CAMPOS_HISTORICOS}
+        fields["cpf"] = ["123.456.789-00"]
+        fields["telefone"] = ["(11) 5555-0130", "5555-0131"]
+        source = {"fonte_sha256": "d"*64, "pagina": 2}
+        main.salvar_transcricao_historica(hid, main.TranscricaoHistoricaIn(**source, campos=fields), None)
+        main.inserir_evidencia(pending, main.EvidenciaHistoricaIn(**source, estado="candidato_duvidoso",
+                                campo="telefone", valor="5555-0132"), None)
+        def results(q="", filtro="todos"):
+            return json.loads(main.listar_gestao_historica(None, q, filtro).body)
+        self.assertEqual([row["id"] for row in results("1155550130", "preenchidos")], [hid])
+        self.assertEqual([row["id"] for row in results("sintética")], [hid])
+        self.assertEqual([row["id"] for row in results("0072", "pendentes")], [pending])
+        self.assertEqual(results(filtro="incompletos"), [])
+        review = main.HistoricoRevisaoIn(identidade_confirmada=True)
+        with self.sessions() as db:
+            p = db.get(m.Paciente, "p1")
+            p.cpf = "12345678900"
+            db.commit()
+        self.error(409, main.confirmar_historico_provisorio, hid, review, None)
+        self.assertEqual(len(main.list_patients(None)), 1)
+        before = main.consultar_evidencias(hid, None)
+        main.confirmar_evidencia(hid, before[0]["id"], main.EvidenciaConfirmacaoIn(confirmado_pelo_paciente=True), None)
+        before = json.loads(json.dumps(main.consultar_evidencias(hid, None), default=lambda d: d.isoformat()))
+        with self.sessions() as db:
+            p = db.get(m.Paciente, "p1")
+            p.cpf = ""
+            db.commit()
+        pid = main.confirmar_historico_provisorio(hid, review, None)["paciente_id"]
+        self.assertEqual(json.loads(main.dados_historicos_do_paciente(pid, None).body), before)
+        patient = next(row for row in main.list_patients(None) if row["id"] == pid)
+        self.assertEqual(patient["numProntuario"], "0071")
+        self.assertTrue(patient["automacoesSuspensas"])
+        self.assertEqual((patient["phone"], patient["email"], patient["lastVisit"], patient["birth"]), ("", "", None, None))
+        self.error(409, main.confirmar_historico_provisorio, hid, review, None)
+        main.cancelar_historico_provisorio(pending, None)
+        self.assertEqual(results(), [])
+        with self.sessions() as db:
+            self.assertEqual(db.query(m.EvidenciaHistorica).filter_by(historico_id=pending).count(), 1)
+        self.who.clinicaId = 2
+        self.error(404, main.dados_historicos_do_paciente, pid, None)
+
     def test_online_history_correction_and_workstation_are_isolated(self):
         historic = main.criar_historico_provisorio(main.HistoricoIn(
             nome="Nome Sintetico", prontuario="444", origem_chave="b"*32), None)
