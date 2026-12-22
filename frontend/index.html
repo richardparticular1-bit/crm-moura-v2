@@ -165,6 +165,12 @@ a.link{color:var(--teal-700)}
 /* aniversário banner */
 .bday-banner{background:linear-gradient(135deg,#fef3c7,#fde68a);border:1px solid #fbbf24;border-radius:14px;padding:14px 16px;margin-bottom:16px;display:flex;align-items:center;gap:12px}
 .bday-banner .emoji{font-size:28px}
+.cad-online-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:12px;align-items:start}
+.cad-online-form{display:grid;gap:10px}
+.cad-online-form label{display:grid;gap:4px;min-width:0}
+.cad-online-form input,.cad-online-form select{width:100%;min-width:0}
+.cad-online-grid .card{min-width:0;overflow-wrap:anywhere}
+@media(max-width:650px){.cad-online-grid{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
 <body>
@@ -559,6 +565,7 @@ const NAV = [
   {id:"dash",label:"Painel",ic:IC.dash},
   {id:"patients",label:"Pacientes",ic:IC.users},
   {id:"historicos",label:"Históricos provisórios",ic:IC.doc,clinicAdmin:true},
+  {id:"cadOnline",label:"Dados cadastrais históricos",ic:IC.doc,clinicAdmin:true},
   {id:"agenda",label:"Agenda",ic:IC.cal},
   {id:"financeiro",label:"Financeiro",ic:IC.money,badge:"financeiro"},
   {id:"orcamentos",label:"Orçamentos",ic:IC.doc,badge:"orcamentos"},
@@ -587,6 +594,7 @@ function go(tab){
     CHAT_POLL = setInterval(reloadChat, 5000);
   }
   if(tab==="historicos") carregarHistoricos();
+  if(tab==="cadOnline") pesquisarCadastroOnline();
   if(tab==="clinicas") carregarClinicasAdmin();
   if(tab==="settings") carregarMeuFeedback();
   if(tab==="feedback") carregarFeedbackAdmin();
@@ -637,6 +645,91 @@ async function revisarHistorico(event,id,confirmar){
 }
 
 
+const camposCadastroOnline={telefone:"Telefone",nascimento:"Nascimento",ultima_visita:"Última visita",cpf:"CPF",rg:"RG",endereco:"Endereço",email:"E-mail",responsavel:"Responsável legal"};
+let cadastroOnline={termo:"",rows:[],selecionado:null,evidencias:[],edicao:null,erro:"",pedido:0};
+async function pesquisarCadastroOnline(event){
+  event?.preventDefault();
+  const termo=event ? new FormData(event.currentTarget).get("busca").trim() : "";
+  const sessao=AUTH_TOKEN, pedido=++cadastroOnline.pedido;
+  cadastroOnline={termo,rows:[],selecionado:null,evidencias:[],edicao:null,erro:"",pedido};
+  try {
+    const rows=await api("GET","/historicos-provisorios");
+    const norm=s=>String(s).normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase();
+    if(sessao!==AUTH_TOKEN || pedido!==cadastroOnline.pedido) return;
+    cadastroOnline.rows=rows.filter(row=>norm(row.nome+" "+row.prontuario).includes(norm(termo)));
+  } catch {
+    if(sessao!==AUTH_TOKEN || pedido!==cadastroOnline.pedido) return;
+    cadastroOnline.erro="Não foi possível pesquisar os históricos.";
+  }
+  if(TAB==="cadOnline") render();
+}
+async function abrirCadastroOnline(id){
+  const sessao=AUTH_TOKEN, pedido=++cadastroOnline.pedido;
+  try {
+    const evidencias=await api("GET","/historicos-provisorios/"+encodeURIComponent(id)+"/evidencias");
+    if(sessao!==AUTH_TOKEN || pedido!==cadastroOnline.pedido) return;
+    Object.assign(cadastroOnline,{selecionado:cadastroOnline.rows.find(row=>row.id===id),evidencias,edicao:null,erro:""});
+  } catch {
+    if(sessao!==AUTH_TOKEN || pedido!==cadastroOnline.pedido) return;
+    cadastroOnline.erro="Não foi possível abrir o histórico.";
+  }
+  if(TAB==="cadOnline") render();
+}
+function editarCadastroOnline(id){
+  cadastroOnline.edicao=cadastroOnline.evidencias.find(row=>row.id===id)||null;
+  render();
+  document.getElementById("cad-valor")?.focus();
+}
+async function salvarCadastroOnline(event){
+  event.preventDefault();
+  const {selecionado,edicao}=cadastroOnline, sessao=AUTH_TOKEN;
+  const form=event.currentTarget, dados=new FormData(form), botao=form.querySelector("button[type=submit]");
+  const payload={campo:edicao?.campo||dados.get("campo"),valor:dados.get("valor"),fonte_sha256:dados.get("fonte"),pagina:Number(dados.get("pagina"))};
+  if(edicao) Object.assign(payload,{evidencia_id:edicao.id,valor_anterior:edicao.valor});
+  botao.disabled=true;
+  try {
+    await api("POST","/historicos-provisorios/"+encodeURIComponent(selecionado.id)+"/revisao-online",payload);
+  } catch(error) {
+    if(sessao===AUTH_TOKEN && form.isConnected) form.querySelector("[role=status]").textContent=error.message;
+    return;
+  } finally {
+    botao.disabled=false;
+  }
+  if(sessao===AUTH_TOKEN && TAB==="cadOnline" && cadastroOnline.selecionado===selecionado) await abrirCadastroOnline(selecionado.id);
+}
+function vCadastroOnline(){
+  if(!AUTH_IS_CLINICAADMIN) return header("Dados cadastrais históricos","Acesso restrito à administração.");
+  const {termo,rows,selecionado,evidencias,edicao,erro}=cadastroOnline;
+  const fonte=edicao||evidencias[0];
+  return header("Dados cadastrais históricos","Informações históricas não confirmadas pelo paciente.")+
+    `<form class="card" onsubmit="pesquisarCadastroOnline(event)">
+      <label>Nome ou número do prontuário <input name="busca" value="${esc(termo)}" type="search"></label>
+      <button class="btn" type="submit">Pesquisar</button>
+    </form>
+    ${erro?`<p role="alert">${esc(erro)}</p>`:""}
+    <div class="cad-online-grid">
+      <section class="card" aria-label="Resultados da busca">
+        <p>${rows.length} históricos encontrados${rows.length>50?" · refine a busca para localizar outros resultados":""}</p>
+        ${rows.slice(0,50).map(row=>`<div><button type="button" class="btn ghost" style="white-space:normal;text-align:left;max-width:100%" onclick="abrirCadastroOnline('${escJS(row.id)}')">${esc(row.nome)} · ${esc(row.prontuario)}</button></div>`).join("")}
+      </section>
+      ${selecionado?`<section class="card" aria-label="Dados do histórico">
+        <h3>${esc(selecionado.nome)} · ${esc(selecionado.prontuario)}</h3>
+        ${evidencias.map(row=>`<p><strong>${esc(camposCadastroOnline[row.campo]||row.campo)}</strong> ${esc(row.valor)}<br>
+          <small>${row.estado==="historico_legivel"?"Histórico não confirmado":row.estado==="candidato_duvidoso"?"Leitura duvidosa":"Confirmado pelo paciente"} · ${esc(row.origem)} · página ${esc(String(row.pagina))} · SHA-256 <span style="overflow-wrap:anywhere">${esc(row.fonte_sha256)}</span></small>
+          ${["manual","manual_online"].includes(row.origem)&&row.estado==="historico_legivel"?`<button type="button" class="btn ghost sm" onclick="editarCadastroOnline('${escJS(row.id)}')">Corrigir</button>`:""}</p>`).join("")||"<p>Nenhum valor cadastral registrado.</p>"}
+        <form onsubmit="salvarCadastroOnline(event)" class="cad-online-form">
+          <h4>${edicao?"Corrigir dado histórico":"Complementar dados históricos"}</h4>
+          ${edicao?`<strong>${esc(camposCadastroOnline[edicao.campo])}</strong>`:`<label>Campo <select name="campo">${Object.entries(camposCadastroOnline).map(([key,label])=>`<option value="${key}">${label}</option>`).join("")}</select></label>`}
+          <label>Valor <input id="cad-valor" name="valor" required maxlength="500" value="${esc(edicao?.valor||"")}"></label>
+          <label>SHA-256 da ficha de origem <input name="fonte" required pattern="[0-9a-f]{64}" autocapitalize="off" spellcheck="false" value="${esc(fonte?.fonte_sha256||"")}" ${edicao?"readonly":""}></label>
+          <label>Página <input name="pagina" type="number" min="1" required value="${esc(String(fonte?.pagina||1))}" ${edicao?"readonly":""}></label>
+          <div><button type="submit" class="btn">Salvar histórico</button>
+          ${edicao?'<button type="button" class="btn ghost" onclick="editarCadastroOnline()">Cancelar correção</button>':""}</div>
+          <p role="status"></p>
+        </form>
+      </section>`:""}
+    </div>`;
+}
 function render(){
   const C = calc();
   const allowedNav=NAV.filter(n=>(!n.superadmin || AUTH_IS_SUPERADMIN) && (!n.clinicAdmin || AUTH_IS_CLINICAADMIN));
@@ -649,7 +742,7 @@ function render(){
   document.getElementById("nav").innerHTML=allowedNav.filter(n=>primaryNav.has(n.id)).map(navButton).join('')+`<details class="nav-more ${primaryNav.has(TAB)?'':'is-active'}"><summary>Mais ${IC.down||'⌄'}</summary><div class="nav-more-panel">${secondaryNav.map(navButton).join('')}</div></details>`;
   document.getElementById('account-name').textContent=AUTH_NOME||'Minha conta';
   document.getElementById('account-avatar').textContent=initials(AUTH_NOME||'M');
-  const views = { dash:vDash, patients:vPatients, historicos:vHistoricos, agenda:vAgenda, financeiro:vFinanceiro, orcamentos:vOrcamentos, gastos:vGastos, ficha:vFicha, confirm:vConfirm, reactivate:vReactivate,
+  const views = { dash:vDash, patients:vPatients, historicos:vHistoricos, cadOnline:vCadastroOnline, agenda:vAgenda, financeiro:vFinanceiro, orcamentos:vOrcamentos, gastos:vGastos, ficha:vFicha, confirm:vConfirm, reactivate:vReactivate,
     retornos:vRetornos, relatorios:vRelatorios, anamnese:vAnamneseRemota, clinicas:vClinicas, feedback:vFeedbackAdmin,
     survey:vSurvey, review:vReview, tarefas:vTarefas, chat:vChat, profissionais:vProfissionais, settings:vSettings };
   document.getElementById("main").innerHTML = views[TAB](C);

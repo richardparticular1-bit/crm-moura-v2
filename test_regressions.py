@@ -13,6 +13,39 @@ from backup_service import GROUPS, export_records, include_files, restore_record
 
 
 class RegressionTests(unittest.TestCase):
+    def test_online_history_correction_and_workstation_are_isolated(self):
+        historic = main.criar_historico_provisorio(main.HistoricoIn(
+            nome="Nome Sintetico", prontuario="444", origem_chave="b"*32), None)
+        hid = historic["id"]
+        source = {"fonte_sha256": "a"*64, "pagina": 1}
+        def workstation(phone):
+            main.salvar_transcricao_historica(hid, main.TranscricaoHistoricaIn(
+                **source, campos={"telefone": [phone], "rg": ["123"]}), None)
+        workstation("1111")
+        existing = main.consultar_evidencias(hid, None)
+        phone = next(row for row in existing if row["campo"] == "telefone")
+        correction = main.RevisaoHistoricaOnline(**source, campo="telefone", valor="2222",
+            valor_anterior="1111", evidencia_id=phone["id"])
+        changed = main.revisar_evidencia_online(hid, correction, None)
+        self.assertEqual(changed["id"], phone["id"])
+        self.assertEqual(changed["origem"], "manual_online")
+        self.error(409, main.revisar_evidencia_online, hid, correction, None)
+        supplement = main.RevisaoHistoricaOnline(**source, campo="email", valor="teste@example.test")
+        first = main.revisar_evidencia_online(hid, supplement, None)
+        self.assertEqual(first["id"], main.revisar_evidencia_online(hid, supplement, None)["id"])
+        workstation("3333")
+        rows = main.consultar_evidencias(hid, None)
+        self.assertEqual({row["valor"] for row in rows}, {"2222", "3333", "123", "teste@example.test"})
+        self.assertTrue(all(row["estado"] == "historico_legivel" and row["fonte_sha256"] == "a"*64 for row in rows))
+        with self.sessions() as db:
+            self.assertEqual(db.get(m.CadastroHistorico, hid).estado, "provisorio")
+            self.assertEqual(db.query(m.Paciente).count(), 2)
+        self.who.clinicaId = 2
+        self.error(404, main.consultar_evidencias, hid, None)
+        self.error(404, main.revisar_evidencia_online, hid, supplement, None)
+        self.who.isSuperAdmin = self.who.isClinicaAdmin = False
+        self.error(403, main.consultar_evidencias, hid, None)
+
     def test_health_does_not_query_database(self):
         from starlette.requests import Request
         async def next_handler(request):

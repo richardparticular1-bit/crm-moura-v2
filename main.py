@@ -1664,6 +1664,62 @@ def salvar_transcricao_historica(hid: str, data: TranscricaoHistoricaIn, request
         return {"ok":True,"estado":"historico_legivel","historico_id":hid,"campos":list(normalized)}
 
 
+class RevisaoHistoricaOnline(EvidenciaHistoricaIn):
+    estado: Literal["historico_legivel"] = "historico_legivel"
+    evidencia_id: str | None = None
+    valor_anterior: str | None = None
+
+
+@app.get("/api/historicos-provisorios/{hid}/evidencias")
+def consultar_evidencias(hid: str, request: Request):
+    user = _historico_admin(request)
+    with SessionLocal() as db:
+        historic = db.query(CadastroHistorico).filter_by(id=hid, clinica_id=user.clinicaId, estado="provisorio").one_or_none()
+        if not historic:
+            raise HTTPException(404, "Histórico provisório indisponível.")
+        rows = db.query(EvidenciaHistorica).filter_by(historico_id=hid).order_by(EvidenciaHistorica.campo, EvidenciaHistorica.id)
+        return [_row(row) for row in rows]
+
+
+@app.post("/api/historicos-provisorios/{hid}/revisao-online")
+def revisar_evidencia_online(hid: str, data: RevisaoHistoricaOnline, request: Request):
+    user = _historico_admin(request)
+    value = data.valor.strip()
+    if not value:
+        raise HTTPException(422, "Informe o valor histórico.")
+    with SessionLocal() as db:
+        historic = _historico_pelo_id(db, user.clinicaId, hid)
+        if historic.estado != "provisorio":
+            raise HTTPException(409, "Registro fora da fila provisória.")
+        query = db.query(EvidenciaHistorica).filter_by(historico_id=hid)
+        item = None
+        if data.evidencia_id:
+            item = query.filter_by(id=data.evidencia_id).one_or_none()
+            if not item or item.valor != data.valor_anterior or item.estado != "historico_legivel" or item.origem not in {"manual", "manual_online"}:
+                raise HTTPException(409, "A evidência mudou ou está protegida. Atualize a ficha.")
+            if (item.campo, item.fonte_sha256, item.pagina) != (data.campo, data.fonte_sha256, data.pagina):
+                raise HTTPException(422, "Correção deve preservar campo, fonte e página.")
+        matches = query.filter_by(campo=data.campo, valor=value, fonte_sha256=data.fonte_sha256, pagina=data.pagina).filter(
+            EvidenciaHistorica.origem.in_(("manual", "manual_online"))
+        )
+        found = matches.filter(EvidenciaHistorica.id != item.id).first() if item else matches.first()
+        if found and item:
+            raise HTTPException(409, "Já existe um valor igual nessa fonte.")
+        if found and not item:
+            return _row(found)
+        if item:
+            item.valor = value
+            item.origem = "manual_online"
+        else:
+            item = EvidenciaHistorica(id=secrets.token_hex(16),historico_id=hid,campo=data.campo,
+                     valor=value,fonte_sha256=data.fonte_sha256,pagina=data.pagina,
+                     estado="historico_legivel",origem="manual_online")
+            db.add(item)
+        db.commit()
+        db.refresh(item)
+        return _row(item)
+
+
 @app.put("/api/patients/{pid}")
 def update_patient(pid: str, data: PacienteIn, request: Request):
     data.numProntuario = data.numProntuario.strip()
