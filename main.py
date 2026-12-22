@@ -1583,36 +1583,41 @@ def confirmar_historico_provisorio(hid: str, data: HistoricoRevisaoIn, request: 
     with SessionLocal() as db:
         _historico_lock(db, user.clinicaId)
         record = _historico_pelo_id(db, user.clinicaId, hid)
-        if record.estado != "provisorio":
-            raise HTTPException(409, "Cadastro histórico já revisado.")
-        _historico_conflito(db, user.clinicaId, record.nome, record.prontuario, record.id)
-        evidence = db.query(EvidenciaHistorica).filter_by(historico_id=record.id)
-        cpf_keys = {re.sub(r"\D", "", row.valor) for row in evidence.filter_by(campo="cpf")
-                    if row.estado != "candidato_duvidoso"}
-        cpf_keys.discard("")
-        if len(cpf_keys) > 1:
-            raise HTTPException(409, "Há CPFs divergentes no histórico. Revise os dados antes da incorporação.")
-        if cpf_keys:
-            existing = db.query(Paciente.cpf).filter_by(clinicaId=user.clinicaId)
-            provisional = db.query(EvidenciaHistorica.valor).join(CadastroHistorico).filter(
-                CadastroHistorico.clinica_id == user.clinicaId, CadastroHistorico.estado == "provisorio",
-                CadastroHistorico.id != record.id, EvidenciaHistorica.campo == "cpf",
-                EvidenciaHistorica.estado != "candidato_duvidoso")
-            if any(re.sub(r"\D", "", value or "") in cpf_keys for (value,) in (*existing.all(), *provisional.all())):
-                raise HTTPException(409, "CPF também registrado em outro cadastro. Identidade exige revisão.")
-        plano = _plano_da_clinica(db, user.clinicaId)
-        if plano and plano.limitePacientes is not None:
-            if db.query(Paciente).filter_by(clinicaId=user.clinicaId).count() >= plano.limitePacientes:
-                raise HTTPException(403, "Limite de pacientes atingido.")
-        patient = Paciente(id=_new_id(), clinicaId=user.clinicaId, name=record.nome, numProntuario=record.prontuario)
-        db.add(patient)
-        db.flush()
-        record.estado = "confirmado"
-        record.paciente_id = patient.id
-        record.revisado_por = user.id
-        record.revisado_em = datetime.now()
+        result = _incorporar_historico(db, user, record)
         db.commit()
-        return {"estado": "confirmado", "paciente_id": patient.id}
+        return result
+
+
+def _incorporar_historico(db, user, record):
+    if record.estado != "provisorio":
+        raise HTTPException(409, "Cadastro histórico já revisado.")
+    _historico_conflito(db, user.clinicaId, record.nome, record.prontuario, record.id)
+    evidence = db.query(EvidenciaHistorica).filter_by(historico_id=record.id)
+    cpf_keys = {re.sub(r"\D", "", row.valor) for row in evidence.filter_by(campo="cpf")
+                if row.estado != "candidato_duvidoso"}
+    cpf_keys.discard("")
+    if len(cpf_keys) > 1:
+        raise HTTPException(409, "Há CPFs divergentes no histórico. Revise os dados antes da incorporação.")
+    if cpf_keys:
+        existing = db.query(Paciente.cpf).filter_by(clinicaId=user.clinicaId)
+        provisional = db.query(EvidenciaHistorica.valor).join(CadastroHistorico).filter(
+            CadastroHistorico.clinica_id == user.clinicaId, CadastroHistorico.estado == "provisorio",
+            CadastroHistorico.id != record.id, EvidenciaHistorica.campo == "cpf",
+            EvidenciaHistorica.estado != "candidato_duvidoso")
+        if any(re.sub(r"\D", "", value or "") in cpf_keys for (value,) in (*existing.all(), *provisional.all())):
+            raise HTTPException(409, "CPF também registrado em outro cadastro. Identidade exige revisão.")
+    plano = _plano_da_clinica(db, user.clinicaId)
+    if plano and plano.limitePacientes is not None:
+        if db.query(Paciente).filter_by(clinicaId=user.clinicaId).count() >= plano.limitePacientes:
+            raise HTTPException(403, "Limite de pacientes atingido.")
+    patient = Paciente(id=_new_id(), clinicaId=user.clinicaId, name=record.nome, numProntuario=record.prontuario)
+    db.add(patient)
+    db.flush()
+    record.estado = "confirmado"
+    record.paciente_id = patient.id
+    record.revisado_por = user.id
+    record.revisado_em = datetime.now()
+    return {"estado": "confirmado", "paciente_id": patient.id}
 
 
 @app.get("/api/patients/{pid}/dados-cadastrais-historicos")
@@ -1741,6 +1746,67 @@ class RevisaoHistoricaOnline(EvidenciaHistoricaIn):
     estado: Literal["historico_legivel"] = "historico_legivel"
     evidencia_id: str | None = None
     valor_anterior: str | None = None
+
+
+class AlteracaoCadastralHistorica(CRMModel):
+    campo: Literal["telefone", "nascimento", "ultima_visita", "cpf", "rg", "endereco", "email", "responsavel"]
+    valor: str = Field(min_length=1, max_length=500)
+    evidencia_id: str | None = None
+    valor_anterior: str | None = None
+
+
+class FormularioCadastralHistorico(CRMModel):
+    alteracoes: list[AlteracaoCadastralHistorica] = Field(max_length=100)
+    identidade_confirmada: Literal[True] | None = None
+
+
+@app.post("/api/historicos-provisorios/{hid}/formulario")
+def salvar_formulario_historico(hid: str, data: FormularioCadastralHistorico, request: Request):
+    user = _historico_admin(request)
+    with SessionLocal() as db:
+        if data.identidade_confirmada:
+            _historico_lock(db, user.clinicaId)
+        historic = _historico_pelo_id(db, user.clinicaId, hid)
+        if historic.estado != "provisorio":
+            raise HTTPException(409, "Registro fora da fila provisória.")
+        rows = db.query(EvidenciaHistorica).filter_by(historico_id=hid).all()
+        by_id = {row.id: row for row in rows}
+        for change in data.alteracoes:
+            value = change.valor.strip()
+            if not value:
+                raise HTTPException(422, "Informe um valor histórico válido.")
+            item = by_id.get(change.evidencia_id)
+            if change.evidencia_id and (
+                not item or item.campo != change.campo or item.valor != change.valor_anterior
+                or item.estado != "historico_legivel" or item.origem not in {"manual", "manual_online"}
+            ):
+                raise HTTPException(409, "Um valor mudou ou está protegido. Reabra o histórico.")
+            duplicate = any(
+                row is not item and row.campo == change.campo and row.valor == value
+                and row.estado != "candidato_duvidoso"
+                for row in rows
+            )
+            if duplicate:
+                if item:
+                    raise HTTPException(409, "Já existe um valor igual para esse campo.")
+                continue
+            if item:
+                item.valor = value
+                item.origem = "manual_online"
+            else:
+                # Entrada declarada no CRM. Sem fonte documental identificada, não atribuir hash.
+                item = EvidenciaHistorica(
+                    id=secrets.token_hex(16), historico_id=hid, campo=change.campo, valor=value,
+                    fonte_sha256="", pagina=1, estado="historico_legivel", origem="manual_online"
+                )
+                db.add(item)
+                rows.append(item)
+        result = {"estado": "provisorio"}
+        if data.identidade_confirmada:
+            db.flush()
+            result = _incorporar_historico(db, user, historic)
+        db.commit()
+        return result
 
 
 @app.get("/api/historicos-provisorios/{hid}/evidencias")

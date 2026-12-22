@@ -167,6 +167,9 @@ a.link{color:var(--teal-700)}
 .bday-banner .emoji{font-size:28px}
 .cad-online-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:12px;align-items:start}
 .cad-online-form{display:grid;gap:10px}
+.cad-online-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start}
+.cad-online-field{display:grid;gap:6px;min-width:0}
+@media(max-width:650px){.cad-online-fields{grid-template-columns:minmax(0,1fr)}}
 .cad-online-form label{display:grid;gap:4px;min-width:0}
 .cad-online-form input,.cad-online-form select{width:100%;min-width:0}
 .cad-online-search,.cad-online-actions{display:flex;flex-wrap:wrap;align-items:end;gap:8px}
@@ -614,32 +617,25 @@ document.addEventListener('keydown',event=>{
 });
 
 /* ── render principal ── */
-async function revisarHistorico(event, id, confirmar){
+async function cancelarHistoricoOnline(event,id){
   const button=event.currentTarget, sessao=AUTH_TOKEN;
-  const aviso=confirmar
-    ?"Confirme somente após verificar a identidade na ficha original. Incorporar à base clínica com os dados da ficha identificados como históricos?"
-    :"Cancelar este histórico provisório? As evidências serão preservadas.";
-  if(!window.confirm(aviso)) return;
+  if(!window.confirm("Cancelar este histórico provisório? As evidências serão preservadas.")) return;
   button.disabled=true;
   try {
-    await api("POST","/historicos-provisorios/"+encodeURIComponent(id)+(confirmar?"/confirmar":"/cancelar"),
-      confirmar?{identidade_confirmada:true}:undefined);
-    if(sessao!==AUTH_TOKEN) return;
-    await pesquisarCadastroOnline();
-    if(confirmar) await reloadAll();
-    toast(confirmar?"Paciente incorporado com dados históricos.":"Histórico cancelado.");
-  } catch(error) {
-    if(sessao===AUTH_TOKEN && TAB==="historicos" && cadastroOnline.selecionado?.id===id){
-      cadastroOnline.erro=error.message;
-      render();
+    await api("POST","/historicos-provisorios/"+encodeURIComponent(id)+"/cancelar");
+    if(sessao===AUTH_TOKEN && TAB==="historicos"){
+      await pesquisarCadastroOnline();
+      toast("Histórico cancelado.");
     }
+  } catch(error) {
+    if(sessao===AUTH_TOKEN && button.isConnected) toast(error.message);
   } finally {
     button.disabled=false;
   }
 }
 
 const camposCadastroOnline={telefone:"Telefone",nascimento:"Nascimento",ultima_visita:"Última visita",cpf:"CPF",rg:"RG",endereco:"Endereço",email:"E-mail",responsavel:"Responsável legal"};
-let cadastroOnline={sessao:"",termo:"",filtro:"todos",rows:[],pagina:0,selecionado:null,evidencias:[],edicao:null,erro:"",pedido:0};
+let cadastroOnline={sessao:"",termo:"",filtro:"todos",rows:[],pagina:0,selecionado:null,evidencias:[],erro:"",pedido:0};
 async function pesquisarCadastroOnline(event){
   event?.preventDefault();
   const sessao=AUTH_TOKEN, pedido=++cadastroOnline.pedido;
@@ -647,7 +643,7 @@ async function pesquisarCadastroOnline(event){
   const mesmaSessao=sessao===cadastroOnline.sessao;
   const termo=dados ? dados.get("busca").trim() : mesmaSessao ? cadastroOnline.termo : "";
   const filtro=dados ? dados.get("filtro") : mesmaSessao ? cadastroOnline.filtro : "todos";
-  cadastroOnline={sessao,termo,filtro,rows:[],pagina:0,selecionado:null,evidencias:[],edicao:null,erro:"",pedido};
+  cadastroOnline={sessao,termo,filtro,rows:[],pagina:0,selecionado:null,evidencias:[],erro:"",pedido};
   try {
     const params=new URLSearchParams({q:termo,filtro});
     const rows=await api("GET","/historicos-provisorios/gestao?"+params);
@@ -664,7 +660,7 @@ async function abrirCadastroOnline(id){
   try {
     const evidencias=await api("GET","/historicos-provisorios/"+encodeURIComponent(id)+"/evidencias");
     if(sessao!==AUTH_TOKEN || pedido!==cadastroOnline.pedido) return;
-    Object.assign(cadastroOnline,{selecionado:cadastroOnline.rows.find(row=>row.id===id),evidencias,edicao:null,erro:""});
+    Object.assign(cadastroOnline,{selecionado:cadastroOnline.rows.find(row=>row.id===id),evidencias,erro:""});
   } catch {
     if(sessao!==AUTH_TOKEN || pedido!==cadastroOnline.pedido) return;
     cadastroOnline.erro="Não foi possível abrir o histórico.";
@@ -674,32 +670,51 @@ async function abrirCadastroOnline(id){
     if(matchMedia("(max-width:650px)").matches) document.getElementById("cad-online-detalhe")?.scrollIntoView({block:"start"});
   }
 }
-function editarCadastroOnline(id){
-  cadastroOnline.edicao=cadastroOnline.evidencias.find(row=>row.id===id)||null;
-  render();
-  document.getElementById("cad-valor")?.focus();
-}
 async function salvarCadastroOnline(event){
   event.preventDefault();
-  const {selecionado,edicao}=cadastroOnline, sessao=AUTH_TOKEN;
-  const form=event.currentTarget, dados=new FormData(form), botao=form.querySelector("button[type=submit]");
-  const payload={campo:edicao?.campo||dados.get("campo"),valor:dados.get("valor"),fonte_sha256:dados.get("fonte"),pagina:Number(dados.get("pagina"))};
-  if(edicao) Object.assign(payload,{evidencia_id:edicao.id,valor_anterior:edicao.valor});
-  botao.disabled=true;
+  const {selecionado,evidencias}=cadastroOnline, sessao=AUTH_TOKEN;
+  const form=event.currentTarget, botoes=form.querySelectorAll("button[type=submit]");
+  const incorporar=event.submitter?.value==="incorporar";
+  if(incorporar && !window.confirm("Você verificou a identidade na ficha original? Salvar e incorporar à base clínica com os dados históricos e as automações suspensas?")) return;
+  const porId=new Map(evidencias.map(row=>[row.id,row]));
+  const alteracoes=Array.from(form.querySelectorAll("input[data-campo]:not([readonly])")).flatMap(input=>{
+    const valor=input.value.trim(), row=porId.get(input.dataset.evidencia);
+    if(!valor || valor===row?.valor) return [];
+    return [{campo:input.dataset.campo,valor,...(row?{evidencia_id:row.id,valor_anterior:row.valor}:{})}];
+  });
+  const status=form.querySelector("[role=status]");
+  if(!alteracoes.length && !incorporar){status.textContent="Nenhuma alteração para salvar.";return;}
+  botoes.forEach(button=>button.disabled=true);
   try {
-    await api("POST","/historicos-provisorios/"+encodeURIComponent(selecionado.id)+"/revisao-online",payload);
+    await api("POST","/historicos-provisorios/"+encodeURIComponent(selecionado.id)+"/formulario",
+      incorporar?{alteracoes,identidade_confirmada:true}:{alteracoes});
   } catch(error) {
-    if(sessao===AUTH_TOKEN && form.isConnected) form.querySelector("[role=status]").textContent=error.message;
+    if(sessao===AUTH_TOKEN && form.isConnected) status.textContent=error.message;
     return;
   } finally {
-    botao.disabled=false;
+    botoes.forEach(button=>button.disabled=false);
   }
   if(sessao===AUTH_TOKEN && TAB==="historicos" && cadastroOnline.selecionado===selecionado){
     const id=selecionado.id;
     await pesquisarCadastroOnline();
-    if(cadastroOnline.rows.some(row=>row.id===id)) await abrirCadastroOnline(id);
-    toast("Dado histórico salvo.");
+    if(incorporar) await reloadAll();
+    else if(cadastroOnline.rows.some(row=>row.id===id)) await abrirCadastroOnline(id);
+    toast(incorporar?"Paciente incorporado com dados históricos.":"Alterações salvas.");
   }
+}
+function camposFormularioHistorico(evidencias){
+  return Object.entries(camposCadastroOnline).map(([campo,label])=>{
+    const rows=evidencias.filter(row=>row.campo===campo && row.estado!=="candidato_duvidoso");
+    const editavel=row=>row?.estado==="historico_legivel" && ["manual","manual_online"].includes(row.origem);
+    const teclado=campo==="telefone"?"tel":campo==="email"?"email":campo==="cpf"?"numeric":"text";
+    const inputs=[...rows];
+    if(campo==="telefone" || !rows.some(editavel)) inputs.push(null);
+    return `<div class="cad-online-field">${inputs.map((row,index)=>{
+      const titulo=index===0?label:campo==="telefone"?"Telefone alternativo":"Outro valor de "+label.toLowerCase();
+      return `<label>${esc(titulo)}<input autocomplete="off" inputmode="${teclado}" data-campo="${campo}" maxlength="500"
+        data-evidencia="${esc(row?.id||"")}" value="${esc(row?.valor||"")}" ${row&&!editavel(row)?"readonly":""}></label>`;
+    }).join("")}</div>`;
+  }).join("");
 }
 function paginarCadastroOnline(delta){
   cadastroOnline.pagina+=delta;
@@ -710,12 +725,11 @@ function rotuloEvidencia(row){
 }
 function corpoEvidencia(row){
   return `<strong>${esc(camposCadastroOnline[row.campo]||row.campo)}</strong> ${esc(row.valor)}<br>
-    <small>${esc(rotuloEvidencia(row))} · ${esc(row.origem)} · página ${esc(String(row.pagina))} · SHA-256 <span style="overflow-wrap:anywhere">${esc(row.fonte_sha256)}</span></small>`;
+    <small>${esc(rotuloEvidencia(row))} · ${esc(row.origem)}${row.fonte_sha256?` · página ${esc(String(row.pagina))} · SHA-256 <span style="overflow-wrap:anywhere">${esc(row.fonte_sha256)}</span>`:" · Sem ficha de origem vinculada"}</small>`;
 }
 function vCadastroOnline(){
   if(!AUTH_IS_CLINICAADMIN) return header("Históricos provisórios","Acesso restrito à administração.");
-  const {termo,filtro,rows,pagina,selecionado,evidencias,edicao,erro}=cadastroOnline;
-  const fonte=edicao||evidencias[0];
+  const {termo,filtro,rows,pagina,selecionado,evidencias,erro}=cadastroOnline;
   const porPagina=25, inicio=pagina*porPagina;
   const filtros={todos:"Todos",preenchidos:"Com dados preenchidos",incompletos:"Incompletos",pendentes:"Pendentes de preenchimento"};
   return header("Históricos provisórios","Revise os dados históricos e confirme a identidade documental antes de incorporar.")+
@@ -737,22 +751,20 @@ function vCadastroOnline(){
       </section>
       ${selecionado?`<section class="card" id="cad-online-detalhe" aria-label="Dados do histórico">
         <h3>${esc(selecionado.nome)} · ${esc(selecionado.prontuario)}</h3>
-        ${evidencias.map(row=>`<p>${corpoEvidencia(row)}
-          ${["manual","manual_online"].includes(row.origem)&&row.estado==="historico_legivel"?`<button type="button" class="btn ghost sm" onclick="editarCadastroOnline('${escJS(row.id)}')">Corrigir</button>`:""}</p>`).join("")||"<p>Nenhum valor cadastral registrado.</p>"}
+        <p class="meta">Dados históricos. A confirmação pelo paciente é independente da incorporação.</p>
         <form onsubmit="salvarCadastroOnline(event)" class="cad-online-form">
-          <h4>${edicao?"Corrigir dado histórico":"Complementar dados históricos"}</h4>
-          ${edicao?`<strong>${esc(camposCadastroOnline[edicao.campo])}</strong>`:`<label>Campo <select name="campo">${Object.entries(camposCadastroOnline).map(([key,label])=>`<option value="${key}">${label}</option>`).join("")}</select></label>`}
-          <label>Valor <input id="cad-valor" name="valor" required maxlength="500" value="${esc(edicao?.valor||"")}"></label>
-          <label>SHA-256 da ficha de origem <input name="fonte" required pattern="[0-9a-f]{64}" autocapitalize="off" spellcheck="false" value="${esc(fonte?.fonte_sha256||"")}" ${edicao?"readonly":""}></label>
-          <label>Página <input name="pagina" type="number" min="1" required value="${esc(String(fonte?.pagina||1))}" ${edicao?"readonly":""}></label>
-          <div><button type="submit" class="btn">Salvar histórico</button>
-          ${edicao?'<button type="button" class="btn ghost" onclick="editarCadastroOnline()">Cancelar correção</button>':""}</div>
+          <div class="cad-online-fields">${camposFormularioHistorico(evidencias)}</div>
+          <div class="cad-online-actions">
+            <button type="submit" class="btn" value="salvar">Salvar</button>
+            <button type="submit" class="btn ghost" value="incorporar">Salvar e incorporar</button>
+            <button type="button" class="btn ghost" onclick="cancelarHistoricoOnline(event,'${escJS(selecionado.id)}')">Cancelar histórico</button>
+          </div>
           <p role="status"></p>
         </form>
-        <div class="cad-online-actions">
-          <button type="button" class="btn" onclick="revisarHistorico(event,'${escJS(selecionado.id)}',true)">Confirmar identidade e incorporar</button>
-          <button type="button" class="btn ghost" onclick="revisarHistorico(event,'${escJS(selecionado.id)}',false)">Cancelar histórico</button>
-        </div>
+        <details>
+          <summary>Detalhes das informações históricas</summary>
+          ${evidencias.map(row=>`<p>${corpoEvidencia(row)}</p>`).join("")||"<p>Nenhuma evidência registrada.</p>"}
+        </details>
       </section>`:""}
     </div>`;
 }

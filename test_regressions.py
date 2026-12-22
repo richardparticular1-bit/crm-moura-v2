@@ -14,6 +14,43 @@ from backup_service import GROUPS, export_records, include_files, restore_record
 
 
 class RegressionTests(unittest.TestCase):
+    def test_historical_form_saves_atomically_and_preserves_provenance(self):
+        historic = main.criar_historico_provisorio(main.HistoricoIn(
+            nome="Cadastro Sintetico", prontuario="0051", origem_chave="a"*32), None)
+        hid = historic["id"]
+        main.salvar_transcricao_historica(hid, main.TranscricaoHistoricaIn(
+            fonte_sha256="b"*64, pagina=2, campos={"telefone": ["1111", "2222"]}), None)
+        previous = next(row for row in main.consultar_evidencias(hid, None) if row["valor"] == "1111")
+        data = main.FormularioCadastralHistorico(alteracoes=[
+            {"campo":"telefone","valor":"3333","evidencia_id":previous["id"],"valor_anterior":"1111"},
+            {"campo":"email","valor":"historico@example.test"},
+            {"campo":"cpf","valor":"123.456.789-00"},
+        ])
+        self.assertEqual(main.salvar_formulario_historico(hid, data, None)["estado"], "provisorio")
+        rows = {row["valor"]:row for row in main.consultar_evidencias(hid, None)}
+        self.assertEqual(set(rows), {"2222","3333","historico@example.test","123.456.789-00"})
+        self.assertEqual((rows["3333"]["id"], rows["3333"]["fonte_sha256"], rows["3333"]["pagina"]),
+                         (previous["id"], "b"*64, 2))
+        self.assertEqual(rows["historico@example.test"]["fonte_sha256"], "")
+        with self.sessions() as db:
+            existing = db.get(m.Paciente, "p1")
+            existing.cpf = "12345678900"
+            db.commit()
+        combined = main.FormularioCadastralHistorico(identidade_confirmada=True,
+            alteracoes=[{"campo":"rg","valor":"555"}])
+        self.error(409, main.salvar_formulario_historico, hid, combined, None)
+        self.assertEqual(len(main.consultar_evidencias(hid, None)), 4)
+        with self.sessions() as db:
+            existing = db.get(m.Paciente, "p1")
+            existing.cpf = ""
+            db.commit()
+        saved = main.salvar_formulario_historico(hid, combined, None)
+        clinical = json.loads(main.dados_historicos_do_paciente(saved["paciente_id"], None).body)
+        self.assertEqual({row["valor"] for row in clinical}, {*rows, "555"})
+        patient = next(row for row in main.list_patients(None) if row["id"] == saved["paciente_id"])
+        self.assertTrue(patient["automacoesSuspensas"])
+        self.assertEqual(patient["phone"], "")
+
     def test_historical_management_incorporation_and_cancellation(self):
         def create(name, chart, key):
             return main.criar_historico_provisorio(main.HistoricoIn(
