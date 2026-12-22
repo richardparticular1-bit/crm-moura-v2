@@ -49,7 +49,10 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual({row["valor"] for row in clinical}, {*rows, "555"})
         patient = next(row for row in main.list_patients(None) if row["id"] == saved["paciente_id"])
         self.assertTrue(patient["automacoesSuspensas"])
-        self.assertEqual(patient["phone"], "")
+        self.assertIn(patient["phone"], {"2222", "3333"})
+        self.assertEqual({patient["phone"], *patient["telefonesAlternativos"]}, {"2222", "3333"})
+        self.assertEqual(patient["camposHistoricos"]["phone"], "historico_legivel")
+        self.assertEqual(main.salvar_formulario_historico(hid, combined, None), saved)
 
     def test_historical_management_incorporation_and_cancellation(self):
         def create(name, chart, key):
@@ -61,6 +64,8 @@ class RegressionTests(unittest.TestCase):
         fields = {field: [f"Valor {field}"] for field in main.CAMPOS_HISTORICOS}
         fields["cpf"] = ["123.456.789-00"]
         fields["telefone"] = ["(11) 5555-0130", "5555-0131"]
+        fields["nascimento"] = ["13/07/1989"]
+        fields["ultima_visita"] = ["2025-10-20"]
         source = {"fonte_sha256": "d"*64, "pagina": 2}
         main.salvar_transcricao_historica(hid, main.TranscricaoHistoricaIn(**source, campos=fields), None)
         main.inserir_evidencia(pending, main.EvidenciaHistoricaIn(**source, estado="candidato_duvidoso",
@@ -90,8 +95,12 @@ class RegressionTests(unittest.TestCase):
         patient = next(row for row in main.list_patients(None) if row["id"] == pid)
         self.assertEqual(patient["numProntuario"], "0071")
         self.assertTrue(patient["automacoesSuspensas"])
-        self.assertEqual((patient["phone"], patient["email"], patient["lastVisit"], patient["birth"]), ("", "", None, None))
-        self.error(409, main.confirmar_historico_provisorio, hid, review, None)
+        self.assertEqual({patient["phone"], *patient["telefonesAlternativos"]}, set(fields["telefone"]))
+        self.assertEqual((patient["email"], patient["lastVisit"], patient["birth"]), ("Valor email", "2025-10-20", "1989-07-13"))
+        self.assertEqual((patient["cpf"], patient["rg"], patient["enderecoResidencial"], patient["respNome"]),
+                         ("123.456.789-00", "Valor rg", "Valor endereco", "Valor responsavel"))
+        self.assertEqual(main.confirmar_historico_provisorio(hid, review, None)["paciente_id"], pid)
+        self.assertEqual(len(main.list_patients(None)), 2)
         main.cancelar_historico_provisorio(pending, None)
         self.assertEqual(results(), [])
         with self.sessions() as db:

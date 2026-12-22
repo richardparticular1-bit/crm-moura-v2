@@ -927,7 +927,8 @@ function openPatientForm(id){
   modal(id?"Editar paciente":"Novo paciente",`
     <label class="f"><span>Nome completo *</span><input id="f-name" value="${esc(p.name)}"></label>
     <div class="grid g2">
-      <label class="f"><span>Telefone (WhatsApp) *</span><input id="f-phone" value="${esc(p.phone)}" placeholder="(11) 99999-9999"></label>
+      <label class="f"><span>${p.camposHistoricos?.phone==="historico_legivel"?"Telefone histórico · não confirmado":"Telefone (WhatsApp) *"}</span><input id="f-phone" value="${esc(p.phone)}" placeholder="(11) 99999-9999">
+      ${p.telefonesAlternativos?.length?`<small class="meta">Telefones alternativos históricos: ${p.telefonesAlternativos.map(esc).join(" · ")}</small>`:""}</label>
       <label class="f"><span>Nascimento</span><input type="date" id="f-birth" value="${p.birth||""}"></label>
     </div>
     <div class="grid g2">

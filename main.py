@@ -1407,9 +1407,86 @@ def _pacientes_com_historico(db, clinica_id):
 def list_patients(request: Request):
     quem = _usuario_logado(request)
     with SessionLocal() as db:
-        suspended = {pid for (pid,) in _pacientes_com_historico(db, quem.clinicaId)}
-        return [{**_row(p), "automacoesSuspensas": p.id in suspended}
+        histories = db.query(CadastroHistorico.paciente_id, EvidenciaHistorica).outerjoin(EvidenciaHistorica).filter(
+            CadastroHistorico.clinica_id == quem.clinicaId, CadastroHistorico.estado == "confirmado",
+            CadastroHistorico.paciente_id.isnot(None)).order_by(EvidenciaHistorica.id)
+        linked = {}
+        for pid, row in histories:
+            rows = linked.setdefault(pid, [])
+            if row is not None:
+                rows.append(row)
+        return [_paciente_com_dados_historicos(p, linked.get(p.id))
                 for p in db.query(Paciente).filter(Paciente.clinicaId == quem.clinicaId).order_by(Paciente.name)]
+
+
+MAPA_CAMPOS_HISTORICOS = {
+    "telefone": "phone", "nascimento": "birth", "ultima_visita": "lastVisit", "cpf": "cpf",
+    "rg": "rg", "endereco": "enderecoResidencial", "email": "email", "responsavel": "respNome",
+}
+
+
+def _valor_historico_no_cadastro(field, value):
+    value = value.strip()
+    if field in {"nascimento", "ultima_visita"}:
+        for pattern, fmt in ((r"[0-9]{4}-[0-9]{2}-[0-9]{2}", "%Y-%m-%d"), (r"[0-9]{2}/[0-9]{2}/[0-9]{4}", "%d/%m/%Y")):
+            if re.fullmatch(pattern, value):
+                try:
+                    return datetime.strptime(value, fmt).date().isoformat()
+                except ValueError:
+                    return ""
+        return ""
+    limit = Paciente.__table__.columns[MAPA_CAMPOS_HISTORICOS[field]].type.length
+    return value if len(value) <= limit else ""
+
+
+def _campos_historicos_recuperados(rows):
+    grouped = {}
+    for row in rows:
+        if row.estado == "candidato_duvidoso" or row.campo not in MAPA_CAMPOS_HISTORICOS:
+            continue
+        value = _valor_historico_no_cadastro(row.campo, row.valor)
+        if value:
+            grouped.setdefault(row.campo, {}).setdefault(value, set()).add(row.estado)
+    return grouped
+
+
+def _chave_telefone_historico(value):
+    digits = re.sub(r"\D", "", value or "")
+    return digits or (value or "").strip()
+
+
+def _paciente_com_dados_historicos(patient, rows):
+    result = {**_row(patient), "automacoesSuspensas": rows is not None}
+    if rows is None:
+        return result
+    matches = {}
+    alternatives = {}
+    for field, values in _campos_historicos_recuperados(rows).items():
+        column = MAPA_CAMPOS_HISTORICOS[field]
+        current = result[column]
+        if current in values:
+            matches[column] = ("confirmado_pelo_paciente" if "confirmado_pelo_paciente" in values[current]
+                               else "historico_legivel")
+        if field == "telefone":
+            primary = _chave_telefone_historico(current)
+            for value in values:
+                key = _chave_telefone_historico(value)
+                if key != primary:
+                    alternatives.setdefault(key, value)
+    result["camposHistoricos"] = matches
+    result["telefonesAlternativos"] = list(alternatives.values())
+    return result
+
+
+def _preencher_cadastro_com_historico(patient, rows):
+    for field, values in _campos_historicos_recuperados(rows).items():
+        column = MAPA_CAMPOS_HISTORICOS[field]
+        if getattr(patient, column, None):
+            continue
+        confirmed = [value for value, states in values.items() if "confirmado_pelo_paciente" in states]
+        preferred = confirmed or list(values)
+        if field == "telefone" or len(preferred) == 1:
+            setattr(patient, column, preferred[0])
 
 
 def _prontuario_key(value: str) -> str:
@@ -1589,6 +1666,8 @@ def confirmar_historico_provisorio(hid: str, data: HistoricoRevisaoIn, request: 
 
 
 def _incorporar_historico(db, user, record):
+    if record.estado == "confirmado" and record.paciente_id:
+        return {"estado": "confirmado", "paciente_id": record.paciente_id}
     if record.estado != "provisorio":
         raise HTTPException(409, "Cadastro histórico já revisado.")
     _historico_conflito(db, user.clinicaId, record.nome, record.prontuario, record.id)
@@ -1611,6 +1690,7 @@ def _incorporar_historico(db, user, record):
         if db.query(Paciente).filter_by(clinicaId=user.clinicaId).count() >= plano.limitePacientes:
             raise HTTPException(403, "Limite de pacientes atingido.")
     patient = Paciente(id=_new_id(), clinicaId=user.clinicaId, name=record.nome, numProntuario=record.prontuario)
+    _preencher_cadastro_com_historico(patient, evidence.order_by(EvidenciaHistorica.id))
     db.add(patient)
     db.flush()
     record.estado = "confirmado"
@@ -1767,6 +1847,8 @@ def salvar_formulario_historico(hid: str, data: FormularioCadastralHistorico, re
         if data.identidade_confirmada:
             _historico_lock(db, user.clinicaId)
         historic = _historico_pelo_id(db, user.clinicaId, hid)
+        if data.identidade_confirmada and historic.estado == "confirmado" and historic.paciente_id:
+            return {"estado": "confirmado", "paciente_id": historic.paciente_id}
         if historic.estado != "provisorio":
             raise HTTPException(409, "Registro fora da fila provisória.")
         rows = db.query(EvidenciaHistorica).filter_by(historico_id=hid).all()
